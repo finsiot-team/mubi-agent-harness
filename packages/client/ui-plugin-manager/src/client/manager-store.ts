@@ -357,6 +357,8 @@ export interface UpdateState {
   readonly to: string
   /** The registry that listed the target; the Host checks and installs it there. */
   readonly registry: Registry
+  /** 来源切换时记录用户将替换的本地依赖，供确认对话框展示。 */
+  readonly source?: string
   readonly phase: 'confirm' | 'running' | 'done'
   /** The steps the Host announced, in order; the last one runs while the update does. */
   readonly steps: readonly PluginUpdateStep[]
@@ -470,7 +472,7 @@ export interface PluginManagerFace {
   /** Check a package's versions once: a package already checked or being checked is left as it is. */
   ensureVersions: (packageName: string) => void
   /** Ask before replacing a package's installed version with a listed newer one. */
-  openUpdate: (packageName: string, version: string) => void
+  openUpdate: (packageName: string, version: string, registry?: Registry) => void
   /** Start the confirmed update. */
   runUpdate: () => void
   /** Leave the confirmation or the outcome; a running update keeps its dialog. */
@@ -850,7 +852,11 @@ export class PluginManagerController {
       ensureVersions: (packageName) => {
         if (this.getSnapshot().versions[packageName] === undefined) void this.checkVersions(packageName)
       },
-      openUpdate: (packageName, version) => {
+      openUpdate: (packageName, version, registry) => {
+        if (registry !== undefined) {
+          this.openMarketUpdate(packageName, version, registry)
+          return
+        }
         const check = this.getSnapshot().versions[packageName]
         if (this.getSnapshot().update?.phase === 'running' || check?.phase !== 'done' || check.list.status !== 'listed') return
         this.patch({ update: {
@@ -917,6 +923,15 @@ export class PluginManagerController {
   private async runUpdate(): Promise<void> {
     const update = this.getSnapshot().update
     if (this.disposed || update === null || update.phase !== 'confirm') return
+    if (update.source !== undefined) {
+      const pkg = this.getSnapshot().packages.find(item => item.name === update.packageName)
+      // 确认期间安装状态可能已被其他客户端修改，不能用旧候选替换新的来源。
+      if (pkg?.source !== update.source || pkg.version !== update.from || !pkg.installed || !pkg.removable
+        || pkg.official || pkg.availability !== 'profile' || pkg.readOnlyReason !== undefined) {
+        this.patch({ update: null })
+        return
+      }
+    }
     const requestId = randomUUID() as PluginInstallRequestId
     const running: UpdateState = { ...update, phase: 'running', steps: [], requestId, result: null }
     this.patch({ update: running })
@@ -926,6 +941,19 @@ export class PluginManagerController {
     this.patch({ update: { ...current, phase: 'done', ...answer.ok ? { result: answer.value } : { lost: answer.error.message } } })
     await this.load()
     await this.checkVersions(update.packageName)
+  }
+
+  /** 用户在发现页选定来源后打开确认；Host 会在执行时重新校验目标版本和当前来源。 */
+  private openMarketUpdate(packageName: string, version: string, registry: Registry): void {
+    const { packages, update } = this.getSnapshot()
+    const pkg = packages.find(item => item.name === packageName)
+    if (this.disposed || update?.phase === 'running' || registry === null || registry.trim() === ''
+      || pkg?.source?.startsWith('file:') !== true || !pkg.installed || !pkg.removable || pkg.official
+      || pkg.availability !== 'profile' || pkg.readOnlyReason !== undefined || pkg.version === undefined) return
+    this.patch({ update: {
+      packageName, from: pkg.version, to: version, registry, source: pkg.source,
+      phase: 'confirm', steps: [], result: null, outputOpen: false,
+    } })
   }
 
   /**

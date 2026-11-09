@@ -15,7 +15,7 @@ import {
   type ConfigDumpLayer,
   type Profile,
 } from '@deepseek-ai/dsh-app-boot'
-import { homePatchPath, prepareProfile, PROFILE_ROOT_FILENAME } from './profile-boot.ts'
+import { homePatchPath, withPreparedProfile, PROFILE_ROOT_FILENAME } from './profile-boot.ts'
 
 const NAME = 'dsh'
 
@@ -29,16 +29,17 @@ const NAME = 'dsh'
  * @param patches - `--patch` overlay paths, in argv order.
  * @param fromDefaultProfile - shipped template that replaces the profile before loading it.
  */
-export function runDumpConfig(
+export async function runDumpConfig(
   profile: string,
   defaultOnly: boolean,
   patches: readonly string[],
   fromDefaultProfile?: string,
-): void {
-  const loaded = prepareProfile(profile, !defaultOnly, fromDefaultProfile)
-  const layers = collectConfigDumpLayers(loaded, defaultOnly, patches)
-  // The dump anchors on the same empty root file the boot includes.
-  process.stdout.write(renderConfigDump(NAME, join(loaded.dir, PROFILE_ROOT_FILENAME), layers))
+): Promise<void> {
+  await withPreparedProfile(profile, !defaultOnly, fromDefaultProfile, (loaded) => {
+    const layers = collectConfigDumpLayers(loaded, defaultOnly, patches)
+    // The dump anchors on the same empty root file the boot includes.
+    process.stdout.write(renderConfigDump(NAME, join(loaded.dir, PROFILE_ROOT_FILENAME), layers))
+  })
 }
 
 /**

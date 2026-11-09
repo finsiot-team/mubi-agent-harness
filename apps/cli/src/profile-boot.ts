@@ -23,6 +23,7 @@ import {
   installFailLoud,
   loadOverlayPatches,
   loadProfile,
+  loadProfileDirectory,
   reportSkippedBundles,
   PluginPackages,
   PROFILE_PATCH_FILENAME,
@@ -35,6 +36,8 @@ import { PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 import { DSH_LAUNCH_ENVIRONMENT_KEY, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { recoverProfileTransaction } from '@deepseek-ai/dsh-plugin-manager/profile-transaction'
 import { provideCmdline, type AppReady } from '@deepseek-ai/dsh-cmdline'
 import { createProcessShutdown, type ProcessShutdown } from './process-shutdown.ts'
 
@@ -87,30 +90,8 @@ const PROFILE_ROOT_CONFIG = `# dsh profile root — an empty entry list. The tre
 /** Root config filename inside a profile directory. */
 export const PROFILE_ROOT_FILENAME = 'cordis.yml'
 
-/**
- * Replace the named custom profile with a fresh copy of one shipped template.
- * This copies only the template's bundle list; local state from the
- * same-named shipped profile is not read, and no inheritance metadata is
- * persisted. The new profile is assembled in a `.<name>.staging-*` directory
- * under the profiles directory and moved into place; only then is any previous
- * target directory, including its dependencies and user patch, deleted. A
- * failed move restores the previous directory; when restoring also fails, it
- * stays in the staging directory. Shipped profile names, compared without
- * case, are reserved. Concurrent replacements leave one complete copy; each
- * one either succeeds or reports the concurrent recreation.
- * @param name - the profile name to create or replace.
- * @param fromDefaultProfile - shipped profile template to copy.
- * @param home - Harness home containing the profile directory.
- * @throws when the template is unknown, the target name is shipped, another process recreates the target
- *   between the two renames, or a file-system operation fails; a restore failure is an `AggregateError`
- *   that names the staging path holding the previous profile.
- */
-export function initializeProfileFromDefault(
-  name: string,
-  fromDefaultProfile: string,
-  home: string = resolveDshHome(),
-): void {
-  const dir = resolveProfileDir(name, home)
+/** 校验模板和目标名称，避免校验失败时改变已有 Profile。 */
+function profileReplacementTemplate(name: string, fromDefaultProfile: string) {
   const template = Object.hasOwn(PROFILE_TEMPLATES, fromDefaultProfile)
     ? PROFILE_TEMPLATES[fromDefaultProfile]
     : undefined
@@ -128,6 +109,24 @@ export function initializeProfileFromDefault(
       + 'omit --from-default-profile to use it',
     )
   }
+  return template
+}
+
+/**
+ * Replace a custom profile with a shipped template, including its dependencies and patch.
+ * Concurrent profile management must stop before replacement: moving the directory also moves its file lock.
+ * A failed move restores the previous directory, or reports the staging path if restoration fails.
+ * @param name - the profile name to create or replace.
+ * @param fromDefaultProfile - shipped profile template to copy.
+ * @param home - Harness home containing the profile directory.
+ */
+export function initializeProfileFromDefault(
+  name: string,
+  fromDefaultProfile: string,
+  home: string = resolveDshHome(),
+): void {
+  const dir = resolveProfileDir(name, home)
+  const template = profileReplacementTemplate(name, fromDefaultProfile)
   mkdirSync(dirname(dir), { recursive: true })
   // The staging directory sits beside the target so both renames stay on one filesystem.
   const staging = mkdtempSync(join(dirname(dir), `.${name}.staging-`))
@@ -185,18 +184,61 @@ export function initializeProfileFromDefault(
  * the Loader needs a real include root to anchor `baseUrl` at the profile
  * directory (the config dump anchors on the same file, so both compose over
  * the identical base).
- * @param name - the profile name.
- * @param userLayer - `false` skips parsing `cordis.patch.yml` (the default dump).
- * @param fromDefaultProfile - shipped template that replaces the profile before loading it.
- * @returns the loaded profile.
- * @throws when explicit initialization names an unknown template or a shipped target.
+ * 调用者必须持有 Profile 锁，并先恢复未完成事务。
  */
-export function prepareProfile(name: string, userLayer = true, fromDefaultProfile?: string): Profile {
-  if (fromDefaultProfile !== undefined) initializeProfileFromDefault(name, fromDefaultProfile)
+function prepareProfileLocked(name: string, userLayer: boolean): Profile {
   const profile = loadProfile(NAME, name, INSTALL_ANCHOR, undefined, { userLayer })
   reportSkippedBundles(NAME, profile)
   writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
   return profile
+}
+
+/**
+ * 在管理操作使用的同一把锁下恢复事务并读取 Profile。
+ * @param dir 已存在或准备初始化的 Profile 目录。
+ * @param operation 需要在锁内完成的读取或初始化。
+ * @returns 回调结果。
+ */
+export async function withProfileStartupLock<T>(dir: string, operation: () => T | Promise<T>): Promise<T> {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  return withFileLock(join(dir, 'package.json'), async () => {
+    await recoverProfileTransaction(dir)
+    return await operation()
+  }, { waitMs: 120000 })
+}
+
+/**
+ * 为启动和配置导出加载 Profile，并在读取期间持有 Profile 文件锁。
+ * @param name Profile 名称。
+ * @param userLayer 是否加载用户层。
+ * @param fromDefaultProfile 用模板替换自定义 Profile；替换期间须停止并发 Profile 操作。
+ * @param operation 锁内使用已加载 Profile 的操作。
+ * @returns 操作结果。
+ */
+export async function withPreparedProfile<T>(
+  name: string, userLayer: boolean, fromDefaultProfile: string | undefined, operation: (profile: Profile) => T | Promise<T>,
+): Promise<T> {
+  const dir = resolveProfileDir(name)
+  if (fromDefaultProfile !== undefined) {
+    profileReplacementTemplate(name, fromDefaultProfile)
+    // 先在锁内恢复已发现的事务，再释放锁：目录替换会移动锁文件，不能声称替换受该锁保护。
+    if (existsSync(dir)) await withProfileStartupLock(dir, () => undefined)
+    initializeProfileFromDefault(name, fromDefaultProfile)
+  } else if (!existsSync(dir) && PROFILE_TEMPLATES[name] === undefined) {
+    throw new Error(`${NAME}: profile ${JSON.stringify(name)} does not exist; create it with 'dsh plugin --profile ${name} add <package>'`)
+  }
+  return withProfileStartupLock(dir, () => operation(prepareProfileLocked(name, userLayer)))
+}
+
+/**
+ * 在 Profile 锁内准备并读取命名 Profile；后续磁盘读取应使用 withPreparedProfile。
+ * @param name Profile 名称。
+ * @param userLayer 是否加载用户层。
+ * @param fromDefaultProfile 替换自定义 Profile 使用的模板。
+ * @returns 已读取的 Profile。
+ */
+export async function prepareProfile(name: string, userLayer = true, fromDefaultProfile?: string): Promise<Profile> {
+  return withPreparedProfile(name, userLayer, fromDefaultProfile, profile => profile)
 }
 
 /** One profile's patch layers, in application order. */
@@ -227,18 +269,26 @@ async function composeProfile(
   fromDefaultProfile?: string,
   resolvedProfile?: ResolvedProfileRuntime,
 ): Promise<ComposedProfile> {
-  const profile = resolvedProfile?.profile ?? prepareProfile(name, true, fromDefaultProfile)
-  if (resolvedProfile !== undefined) writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
-  const resolutionOptions = { installAnchor: resolvedProfile?.installAnchor ?? INSTALL_ANCHOR, profile }
-  const resolution = await createRuntimeResolution(resolutionOptions)
-  const overlays = patchFiles.flatMap(file => loadOverlayPatches(NAME, resolve(file)))
-  return { profile, resolution, overlays }
+  const compose = async (profile: Profile): Promise<ComposedProfile> => {
+    if (resolvedProfile !== undefined) writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
+    const resolutionOptions = { installAnchor: resolvedProfile?.installAnchor ?? INSTALL_ANCHOR, profile }
+    const resolution = await createRuntimeResolution(resolutionOptions)
+    const overlays = patchFiles.flatMap(file => loadOverlayPatches(NAME, resolve(file)))
+    return { profile, resolution, overlays }
+  }
+  if (resolvedProfile === undefined) return withPreparedProfile(name, true, fromDefaultProfile, compose)
+  if (fromDefaultProfile !== undefined) throw new Error('dsh: --from-default-profile cannot be used with an application-owned Profile')
+  return withProfileStartupLock(resolvedProfile.dir, () => {
+    const profile = loadProfileDirectory(NAME, resolvedProfile.dir, resolvedProfile.installAnchor)
+    reportSkippedBundles(NAME, profile)
+    return compose(profile)
+  })
 }
 
 /** An application-owned profile and its independent installation fallback. */
 export interface ResolvedProfileRuntime {
-  /** Profile already loaded from the application's own directory. */
-  profile: Profile
+  /** 应用持有的 Profile 目录；启动读取必须在文件锁内完成。 */
+  dir: string
   /** Absolute package.json path of the application's dsh installation. */
   installAnchor: string
 }

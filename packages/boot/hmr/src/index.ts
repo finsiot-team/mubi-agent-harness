@@ -258,6 +258,8 @@ class Hmr extends Service {
   private readonly configPaths = new Set<string>()
   private readonly manifests = new PackageManifests()
   private readonly files = new ModuleFiles()
+  /** 上一代包的真实目录必须在链接移除前保存，供卸载后清理模块缓存。 */
+  private mapped: Set<string>
   /** Every module statically reachable from the process entry point, including those under node_modules; collected on first use. */
   private hostModules!: () => Promise<Set<string>>
 
@@ -312,6 +314,7 @@ class Hmr extends Service {
     }
     this.internal = this.ctx.loader.internal
     this.baseDir = fileURLToPath(new URL(config.base || '.', ctx.baseUrl))
+    this.mapped = mappedDirectories(ctx.get('pluginPackages')?.resolution)
   }
 
   /**
@@ -929,7 +932,9 @@ class Hmr extends Service {
     // Entries this recomposition stops start again, and fail it when they cannot.
     const running = [...this.ctx.loader.entries()].filter(entry => entry.fiber?.state === FiberState.ACTIVE)
     // Read while the packages are still on disk, so a removed link's target is known in its real spellings.
-    const mapped = mappedDirectories(this.ownerContext.get('pluginPackages')?.resolution)
+    const currentMapped = mappedDirectories(this.ownerContext.get('pluginPackages')?.resolution)
+    const mapped = new Set([...this.mapped, ...currentMapped])
+    const dropped = [...this.mapped].filter(dir => !currentMapped.has(dir))
     let comparison: ProfileComparison | undefined
     let comparedAt = 0
     let pending: PendingModule[] = []
@@ -938,8 +943,14 @@ class Hmr extends Service {
       comparedAt = this.files.now()
       // A failed comparison keeps every record, so the next recomposition compares the same modules again.
       comparison = await this.contained('comparing loaded modules with disk', () => {
-        const roots = profileRoots(profile.dir)
-        return Promise.resolve({ roots, ...this.files.compare(this.profileModules(roots)) })
+        const roots = [...new Set([...profileRoots(profile.dir), ...dropped])]
+        const compared = this.files.compare(this.profileModules(roots))
+        // 回滚会将入口切回旧目录，失败版本的文件本身仍在；必须主动替换其已加载模块。
+        for (const url of this.profileModules(dropped)) {
+          const filename = fileURLToPath(url)
+          if (![...currentMapped].some(dir => filename.startsWith(dir))) compared.stale.add(url)
+        }
+        return Promise.resolve({ roots, ...compared })
       }, undefined)
       // Changed modules stay stale until replaced, including when the generation cannot be applied.
       pending = [...comparison?.stale ?? []].map(url => ({ url, reason: 'module-comparison' }))
@@ -971,9 +982,10 @@ class Hmr extends Service {
       return { warnings: result.warnings, pending, ...restartReason === undefined ? {} : { restartReason } }
     } finally {
       const recorded = comparison
-      await this.contained('evicting dropped packages', () => {
+      await this.contained('evicting dropped packages', async () => {
         const kept = mappedDirectories(this.ownerContext.get('pluginPackages')?.resolution)
-        return this.evictDropped([...mapped].filter(dir => !kept.has(dir)), kept)
+        await this.evictDropped([...mapped].filter(dir => !kept.has(dir)), kept)
+        this.mapped = kept
       }, undefined)
       await this.contained('recording loaded module files', () => {
         if (recorded === undefined) return
@@ -1080,6 +1092,12 @@ function mappedDirectories(resolution: RuntimeResolution | undefined): Set<strin
   if (resolution === undefined) return directories
   const dirs = [...resolution.entries.filter(entry => entry.scope === 'profile').map(entry => entry.packageDir),
     ...resolution.linkedRoots.map(root => root.realPath)]
+  if (resolution.profileDir !== undefined) {
+    for (const name of resolution.localPackageNames) {
+      const entry = join(resolution.profileDir, 'node_modules', name)
+      if (existsSync(entry)) dirs.push(entry)
+    }
+  }
   for (const dir of dirs) for (const spelling of existsSync(dir) ? realSpellings(dir) : [dir]) directories.add(spelling + sep)
   return directories
 }

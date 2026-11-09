@@ -272,7 +272,7 @@ export interface PluginVersion {
   readonly incompatible?: IncompatiblePlugin
 }
 
-/** The versions a registry offers for an installed registry package, read without changing the profile. */
+/** The versions a registry offers for an installed package, read without changing the profile. */
 export type PluginVersionList =
   | {
     readonly status: 'listed'
@@ -288,7 +288,7 @@ export type PluginVersionList =
   }
   | {
     readonly status: 'refused'
-    /** `not-updatable`: the package is not an installed profile dependency resolved from a registry. */
+    /** `not-updatable`: the package is not eligible for an update using the requested source. */
     readonly problem: 'not-updatable' | 'not-found' | 'network' | 'unknown'
     readonly reason: string
     /** The registries asked, in order; empty for `not-updatable`. */
@@ -297,13 +297,13 @@ export type PluginVersionList =
 
 /** Where a version listing asks. */
 export interface ListVersionsOptions {
-  /** The registry asked first; absent, the one this process last installed the package from, else the configured one. */
+  /** The installed registry; required as an explicit HTTP(S) URL to query a file dependency. */
   readonly registry?: Registry
 }
 
 /** Where an update asks for its target, and the request id its progress names. */
 export interface UpdateBundleOptions {
-  /** The registry asked first, normally the one that answered `listVersions`; absent, as for `listVersions`. */
+  /** The installed registry, or the explicitly selected HTTP(S) registry when replacing a file dependency. */
   readonly registry?: Registry
   /** Names the update's progress and the target installation's logs; `cancelInstall` stops only that installation. */
   readonly requestId?: PluginInstallRequestId

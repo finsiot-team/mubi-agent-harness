@@ -40,6 +40,10 @@
       "types": "./lib/types/operations.d.ts",
       "default": "./lib/types/operations.js"
     },
+    "./profile-transaction": {
+      "types": "./lib/types/profile-transaction.d.ts",
+      "default": "./lib/types/profile-transaction.js"
+    },
     "./tools": {
       "types": "./lib/types/tools.d.ts",
       "default": "./lib/types/tools.js"

@@ -1,5 +1,5 @@
 /** Profile reconciliation replaces plugins whose installed package files changed, through a real Loader and Node cache. */
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import NodeModule, { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -7,8 +7,9 @@ import { pathToFileURL } from 'node:url'
 import { Context, FiberState, type Plugin } from '@deepseek-ai/cordis'
 import Loader, { ModuleLoader, type Entry } from '@deepseek-ai/cordis-plugin-loader'
 import {
-  boot, initProfile, ProfileRuntimeResolution, readProfileManifest, readProfilePatches, reconcileProfilePatches, ResolutionRestartRequired,
-  type PluginPackages, type ProfileContext, type RuntimeResolution,
+  boot, createRuntimeResolution, initProfile, loadProfileDirectory, PluginPackages, ProfileRuntimeResolution,
+  readProfileManifest, readProfilePatches, reconcileProfilePatches, ResolutionRestartRequired,
+  type ProfileContext, type RuntimeResolution,
 } from '@deepseek-ai/dsh-app-boot'
 import Timer from '@deepseek-ai/cordis-plugin-timer'
 import { expect, it, onTestFinished, vi } from 'vitest'
@@ -115,7 +116,7 @@ function linked(home: string, dir: string, value: number): string {
   return target
 }
 
-async function fixture(bundles = ['addon', 'other'], before?: (home: string, dir: string) => Promise<void>, ready = true) {
+async function fixture(bundles = ['addon', 'other'], before?: (home: string, dir: string) => Promise<void>, ready = true, withResolution = false) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'hmr-package-reload-')))
   const dir = join(home, 'profiles', 'test')
   initProfile(dir, bundles)
@@ -138,12 +139,19 @@ async function fixture(bundles = ['addon', 'other'], before?: (home: string, dir
   const trace: string[] = []
   let commit: (() => void) | undefined
   const firstWatcher = watchers.length
-  const ctx = await boot('test', join(dir, 'cordis.yml'), readProfilePatches('test', profile), (host) => {
+  const ctx = await boot('test', join(dir, 'cordis.yml'), readProfilePatches('test', profile), async (host) => {
     host.provide('profileContext', profile)
     host.provide('reloadTrace', trace)
     host.provide('appReady', { onReady(listener) { commit = listener; return () => { commit = undefined } } })
     host.loader.builtins.timer = Timer
     host.loader.builtins.hmr = Hmr
+    if (withResolution) {
+      file(profile.installAnchor, '{"name":"test-install","version":"1.0.0"}')
+      const selected = loadProfileDirectory('test', dir, profile.installAnchor)
+      await host.plugin(PluginPackages, {
+        resolution: await createRuntimeResolution({ installAnchor: profile.installAnchor, profile: selected, home }),
+      })
+    }
   })
   onTestFinished(async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) })
   await ctx.loader.await()
@@ -255,12 +263,13 @@ function resolution(
     // The compatibility preflight finds no package metadata and admits every row.
     packageOf: () => undefined,
     get resolution() { return current },
+    targetsChanged: () => false,
     replace(next: RuntimeResolution) {
       calls.push(`publish:${next.entries.map(entry => entry.name).join(',')}`)
       replace()
       current = next
     },
-  } as Pick<PluginPackages, 'packageOf' | 'resolution' | 'replace'> as PluginPackages)
+  } as Pick<PluginPackages, 'packageOf' | 'resolution' | 'targetsChanged' | 'replace'> as PluginPackages)
   return calls
 }
 
@@ -735,6 +744,77 @@ it('loads a package reinstalled at the same path after removal', async () => {
   f.trace.length = 0
   await f.reconcile()
   expect(f.trace).toEqual(['start:2:1:-'])
+})
+
+it('evicts a removed isolated CommonJS package before it is installed at a new target', async () => {
+  const f = await fixture(['cjs-addon'], async (_home, dir) => {
+    const entry = join(dir, 'node_modules', 'cjs-addon')
+    const unit = join(dir, '.plugin-manager', 'isolated', 'first', 'node_modules')
+    mkdirSync(unit, { recursive: true })
+    renameSync(entry, join(unit, 'cjs-addon'))
+    symlinkSync(join(unit, 'cjs-addon'), entry, process.platform === 'win32' ? 'junction' : 'dir')
+    const manifest = readProfileManifest('test', dir)
+    manifest.dependencies = { ...manifest.dependencies, 'cjs-addon': 'file:first' }
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest))
+  }, true, true)
+  const entry = join(f.dir, 'node_modules', 'cjs-addon')
+  const oldMain = join(realpathSync(entry), 'index.cjs')
+  expect(createRequire(import.meta.url).cache[oldMain]).toBeDefined()
+  f.select([])
+  await f.reconcile()
+  unlinkSync(entry)
+  const manifest = readProfileManifest('test', f.dir)
+  delete manifest.dependencies?.['cjs-addon']
+  writeFileSync(join(f.dir, 'package.json'), JSON.stringify(manifest))
+  await f.reconcile()
+  expect(createRequire(import.meta.url).cache[oldMain]).toBeUndefined()
+  const unit = join(f.dir, '.plugin-manager', 'isolated', 'second')
+  commonjs(unit, 2)
+  symlinkSync(join(unit, 'node_modules', 'cjs-addon'), entry, process.platform === 'win32' ? 'junction' : 'dir')
+  manifest.dependencies = { ...manifest.dependencies, 'cjs-addon': 'file:second' }
+  writeFileSync(join(f.dir, 'package.json'), JSON.stringify(manifest))
+  f.select(['cjs-addon'])
+  await f.reconcile()
+  expect(f.trace).toEqual(['start:cjs:1', 'stop:cjs', 'start:cjs:2'])
+})
+
+it.each(['import', 'activation'] as const)('starts the restored isolated package after its replacement fails at %s', async (phase) => {
+  const f = await fixture(['addon'], async (_home, dir) => {
+    const entry = join(dir, 'node_modules', 'addon')
+    const unit = join(dir, '.plugin-manager', 'isolated', 'first', 'node_modules')
+    mkdirSync(unit, { recursive: true })
+    renameSync(entry, join(unit, 'addon'))
+    symlinkSync(join(unit, 'addon'), entry, process.platform === 'win32' ? 'junction' : 'dir')
+    const manifest = readProfileManifest('test', dir)
+    manifest.dependencies = { ...manifest.dependencies, addon: 'file:first' }
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest))
+  }, true, true)
+  quiet(f.ctx)
+  const entry = join(f.dir, 'node_modules', 'addon')
+  const previous = realpathSync(entry)
+  const originalManifest = readFileSync(join(f.dir, 'package.json'), 'utf8')
+  f.select([])
+  await f.reconcile()
+  unlinkSync(entry)
+  const manifest = readProfileManifest('test', f.dir)
+  delete manifest.dependencies?.addon
+  writeFileSync(join(f.dir, 'package.json'), JSON.stringify(manifest))
+  await f.reconcile()
+  const unit = join(f.dir, '.plugin-manager', 'isolated', 'second')
+  const failure = phase === 'import' ? 'missing-replacement-dependency' : 'replacement cannot start'
+  addon(unit, '2', phase === 'import'
+    ? "import 'missing-replacement-dependency'\nexport function apply() {}\n"
+    : "export function apply() { throw new Error('replacement cannot start') }\n")
+  symlinkSync(join(unit, 'node_modules', 'addon'), entry, process.platform === 'win32' ? 'junction' : 'dir')
+  manifest.dependencies = { ...manifest.dependencies, addon: 'file:second' }
+  writeFileSync(join(f.dir, 'package.json'), JSON.stringify(manifest))
+  f.select(['addon'])
+  await expect(f.reconcile()).rejects.toThrow(failure)
+  unlinkSync(entry)
+  symlinkSync(previous, entry, process.platform === 'win32' ? 'junction' : 'dir')
+  writeFileSync(join(f.dir, 'package.json'), originalManifest)
+  await expect(f.reconcile()).resolves.toEqual({ warnings: [], pending: [] })
+  expect(f.trace).toEqual(['start:1:1:-', 'stop:1', 'start:1:1:-'])
 })
 
 it('replaces a CommonJS plugin whose required file changed', async () => {

@@ -32,7 +32,7 @@ import {
   type PluginManagerFace, type PluginManagerState, type RegistryChoice, type VersionCheck,
 } from './manager-store.ts'
 import { managementText, noticeText, packageText, registryText, restartText, rowText, type Translate } from './presentation.ts'
-import type { PluginPackageRef, PluginRowRef, PluginsSubject } from './slot-contract.ts'
+import type { PluginPackageRef, PluginRowRef, PluginsSubject, PluginTabUpdateTarget } from './slot-contract.ts'
 import type { ConfigPageForm } from './slot-contract.ts'
 import { UpdateDialog, VersionSection } from './versions.tsx'
 import { BundleDetailSection } from './BundleDetailSection.tsx'
@@ -681,6 +681,7 @@ function RowDetail({ pkg, row, t, resolveText, onBack, renderSlot, form }: {
 function PackageDetail({
   pkg, t, resolveText, busy, rowBusy, configured, configure, renderSlot, inMore, versions, detail,
   onBack, onSetEnabled, onUninstall, onUpdate, onSetRowEnabled, onEnsureVersions, onCheckVersions, onUpdateVersion,
+  marketUpdate, onMarketUpdate,
 }: {
   readonly pkg: PackageView
   /** The package's version check, when one started. */
@@ -707,6 +708,8 @@ function PackageDetail({
   readonly onCheckVersions: () => void
   /** Ask before installing one listed newer version. */
   readonly onUpdateVersion: (version: string) => void
+  readonly marketUpdate: PluginTabUpdateTarget | undefined
+  readonly onMarketUpdate: () => void
 }): ReactNode {
   const { title, description, beta } = packageText(pkg, resolveText)
   const newer = versionUpdate(versions)
@@ -722,6 +725,10 @@ function PackageDetail({
         actions={(
           <div className={css.detailActions}>
             {renderSlot('plugins.detail.actions', { subject })}
+            {marketUpdate === undefined ? null : (
+              <Button variant="primary" size="sm" icon={<IconRefreshOutlineRegular size={13} />}
+                disabled={busy} onClick={onMarketUpdate}>{t('switchSourceUpdate')}</Button>
+            )}
             {updateAvailable(pkg) ? (
               <Button variant="outline" size="sm" icon={<IconRefreshOutlineRegular size={13} />}
                 disabled={busy} aria-label={t('updateLabel', { name: title })} onClick={onUpdate}>
@@ -765,6 +772,9 @@ function PackageDetail({
         </div>
         <p className={css.detailName}><code data-plugin-name>{pkg.name}</code></p>
         {description === undefined ? null : <p className={css.detailDesc}>{description}</p>}
+        {marketUpdate === undefined ? null : (
+          <p className={css.detailDesc}>{t('switchSourceDetails', { source: pkg.source ?? '', registry: marketUpdate.registry ?? '', version: marketUpdate.version })}</p>
+        )}
       </div>
       <MetadataError error={pkg.meta?.error} t={t} />
       {pkg.error === undefined ? null : <p className={css.reason} role="status">{t('reasonLabel')}: {managementText(pkg.error, t)}</p>}
@@ -1521,6 +1531,12 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
   useEffect(() => { if (tab !== selectedTab) setTab(tab) }, [tab, selectedTab, setTab])
   const tabsId = useId()
   const [activation, setActivation] = useState<string | null>(null)
+  const [marketSelection, setMarketSelection] = useState<{
+    name: string
+    source: string
+    version: string
+    target: PluginTabUpdateTarget
+  } | null>(null)
   const [headerRef] = useState(props.createHeaderRef)
   useEffect(() => { ensure() }, [ensure])
   // Installation highlights visible cards without changing the user's current page.
@@ -1691,7 +1707,15 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
             <div role="tabpanel" id={`${tabsId}-${tab}-panel`} aria-labelledby={`${tabsId}-${tab}`} className={css.tabPanel}>
               {renderSlot('plugins.tab', {
                 install: props.installFrom,
-                openPackage: (name) => { setTab(INSTALLED_TAB); setView({ kind: 'package', name, returnTab: tab }) },
+                openPackage: (name, update) => {
+                  const pkg = listed.find(item => item.name === name)
+                  // 只保留本次发现页选择的候选，并绑定当前安装状态，避免旧候选用于其他来源。
+                  setMarketSelection(update?.registry && pkg?.source?.startsWith('file:') && pkg.version !== undefined
+                    && pkg.installed && pkg.removable && !pkg.official && pkg.availability === 'profile' && pkg.readOnlyReason === undefined
+                    ? { name, source: pkg.source, version: pkg.version, target: update } : null)
+                  setTab(INSTALLED_TAB)
+                  setView({ kind: 'package', name, returnTab: tab })
+                },
               }, { only: tab })}
             </div>
           )
@@ -1758,6 +1782,7 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
                   load={props.loadDetail} retry={props.retryDetail} image={props.detailImage} />
               )}
               onBack={() => {
+                setMarketSelection(null)
                 if (returnTab !== undefined) setTab(returnTab)
                 setView({ kind: backToMore ? 'more' : 'list' })
               }}
@@ -1769,6 +1794,14 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
               onEnsureVersions={props.ensureVersions}
               onCheckVersions={() => { props.checkVersions(openPkg.name) }}
               onUpdateVersion={(version) => { props.openUpdate(openPkg.name, version) }}
+              marketUpdate={returnTab !== undefined && marketSelection?.name === openPkg.name && marketSelection.source === openPkg.source
+                && marketSelection.version === openPkg.version && openPkg.installed && openPkg.removable && !openPkg.official
+                && openPkg.availability === 'profile' && openPkg.readOnlyReason === undefined ? marketSelection.target : undefined}
+              onMarketUpdate={() => {
+                if (marketSelection !== null) {
+                  props.openUpdate(openPkg.name, marketSelection.target.version, marketSelection.target.registry)
+                }
+              }}
             />
           )
           : null}

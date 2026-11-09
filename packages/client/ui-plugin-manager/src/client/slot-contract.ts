@@ -91,6 +91,13 @@ export interface PluginTabInstall {
   readonly version: string
 }
 
+/** A market release selected for updating an installed bundle. */
+export interface PluginTabUpdateTarget {
+  readonly version: string
+  /** The registry declared by the selected market index version. */
+  readonly registry?: string | null
+}
+
 /** Owner props of a page tab another plugin contributes, such as Discover. */
 export interface PluginTabProps {
   /**
@@ -100,10 +107,12 @@ export interface PluginTabProps {
    */
   readonly install: (target: PluginTabInstall) => void
   /**
-   * Switch to the Installed tab and open a bundle's page, whose back button returns to the calling tab.
+   * Switch to the Installed tab and open a bundle's page, whose back button returns to the calling tab. A market
+   * update target carries the exact release and registry so a custom source does not lose its origin.
    * @param packageName - npm package name of the bundle.
+   * @param update - the market version selected for updating, when opening from an update-available entry.
    */
-  readonly openPackage: (packageName: string) => void
+  readonly openPackage: (packageName: string, update?: PluginTabUpdateTarget) => void
 }
 
 /** Add-plugin menu actions, independent of any selected bundle or Session. */

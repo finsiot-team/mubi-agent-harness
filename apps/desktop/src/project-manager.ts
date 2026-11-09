@@ -23,6 +23,8 @@ import type { DesktopPaths } from './paths.ts'
 import type { DesktopRelease } from './release.ts'
 import { readDesktopRuntime } from './runtime-tree.ts'
 import { initProfile, removeLinkProjections, sanitizeProfile } from '@deepseek-ai/dsh-app-boot'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { recoverProfileTransaction } from '@deepseek-ai/dsh-plugin-manager/profile-transaction'
 import { PROFILE_TEMPLATES, type ProfileTemplate } from '@deepseek-ai/dsh-official-bundles'
 
 const PROJECT_NAME = '@deepseek-ai/dsh-desktop-runtime'
@@ -121,7 +123,11 @@ export class DesktopProjectManager {
     try {
       writeSync(descriptor, `${String(process.pid)}\n`)
       fsyncSync(descriptor)
-      return await operation()
+      // 与插件管理器共用清单锁，先恢复中断事务，再初始化或修改 Profile。
+      return await withFileLock(join(this.paths.profile, 'package.json'), async () => {
+        await recoverProfileTransaction(this.paths.profile)
+        return await operation()
+      }, { waitMs: 120000 })
     } finally {
       closeSync(descriptor)
       unlinkSync(lockPath)

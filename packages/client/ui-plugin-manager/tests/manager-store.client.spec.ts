@@ -2139,6 +2139,30 @@ describe('version checks and updates', () => {
   }
   const UPDATED = { from: '0.16.0', to: '0.17.0', step: 'install' as const, result: { ...APPLIED, version: '0.17.0' } }
 
+  it('sends an explicitly confirmed file source switch without asking the file version list', async () => {
+    const local: BundleInfo = { ...BUNDLE, source: 'file:/tmp/plugin.tgz', updatable: false, removable: true }
+    const listVersions = vi.fn(() => Promise.resolve(ok(LISTED)))
+    const updateBundle = vi.fn(() => Promise.resolve(ok(UPDATED)))
+    const { controller, face, state } = bench({ listBundles: vi.fn(() => Promise.resolve(ok([local]))), listVersions, updateBundle })
+    await controller.load()
+    face.openUpdate(local.name, '0.17.0', 'https://r.example/')
+    expect(state().update).toMatchObject({ source: local.source, from: local.version, to: '0.17.0', registry: 'https://r.example/', phase: 'confirm' })
+    expect(listVersions).not.toHaveBeenCalled()
+    expect(updateBundle).not.toHaveBeenCalled()
+    face.runUpdate()
+    await vi.waitFor(() => { expect(updateBundle).toHaveBeenCalledOnce() })
+    expect(updateBundle).toHaveBeenCalledWith(local.name, '0.17.0', { registry: 'https://r.example/', requestId: expect.any(String) as PluginInstallRequestId })
+  })
+
+  it('does not allow a market source switch for registry installations or an unspecified registry', async () => {
+    const { controller, face, state } = bench({ listBundles: vi.fn(() => Promise.resolve(ok([UPDATABLE]))) })
+    await controller.load()
+    face.openUpdate(UPDATABLE.name, '0.17.0', 'https://r.example/')
+    expect(state().update).toBeNull()
+    face.openUpdate(UPDATABLE.name, '0.17.0', null)
+    expect(state().update).toBeNull()
+  })
+
   it('offers the newest version that declares a bundle, accepts this DSH, and is neither deprecated nor a prerelease', () => {
     expect(updateCandidate(LISTED)?.version).toBe('0.17.0')
     expect(updateCandidate({ ...LISTED, versions: LISTED.versions.slice(0, 3) })).toBeUndefined()

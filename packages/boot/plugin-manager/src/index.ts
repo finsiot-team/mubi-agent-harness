@@ -1,11 +1,11 @@
 /** Current-profile plugin and bundle management over shared dsh plugin operations. */
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { readFile, rm } from 'node:fs/promises'
+import { readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
-import { Context } from '@deepseek-ai/cordis'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { Context, FiberState } from '@deepseek-ai/cordis'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import z from '@deepseek-ai/schemastery'
@@ -31,13 +31,17 @@ import { bundleManifest, readProfileRegistry, registryArguments, runProfilePnpm,
 import { classifyInstallFailure } from './install-failure.ts'
 import { officialBundleInstallTarget } from './official-install-target.ts'
 import { dependencySpec, InvalidInstallSpecError, parseInstallSpec, type ParsedInstallSpec } from './install-spec.ts'
-import { attributeFailure, normalizeRegistry, NPMMIRROR_REGISTRY, registryPlan } from './registry.ts'
+import { attributeFailure, mubiPluginRegistryFromTarball, normalizeRegistry, NPMMIRROR_REGISTRY, registryPlan } from './registry.ts'
 import { flatten, writePluginEnabled } from './patch.ts'
 import { incompatiblePlugin, ManagementFailure } from './failure.ts'
 import { approveBuilds, recordPendingBuilds } from './build-approval.ts'
 import { checkGithubConnection } from './github-connection.ts'
 import { chooseGitTransport, sshGitSpec } from './git-transport.ts'
 import { newerVersions, VERSION_FIELDS, VERSION_LIST_FIELDS, versionFacts } from './versions.ts'
+import { readLockedPackageResolution } from './lockfile.ts'
+import { readInstalledRegistries } from './registry-store.ts'
+import { createInstallUnit, recordInstallUnit } from './isolated-install.ts'
+import { beginProfileTransaction, recoverProfileTransaction, type ProfileTransaction } from './profile-transaction.ts'
 import type {
   BundleDetail, BundleInfo, BundleRowInfo, ChangeResult, InspectOptions, InstallBundleOptions, ListVersionsOptions, ManagementError,
   PackageResult, PluginChange, PluginEntryId, PluginInfo, PluginInstallCancellation, PluginInstallProgress, PluginInstallRequestId,
@@ -92,9 +96,6 @@ const DETAIL_FILE_PATH = '/api/plugin-manager/detail-file'
 /** An http(s) URL, as pnpm's `--registry` takes it. */
 const REGISTRY_URL = /^https?:\/\/\S+$/
 
-/** The profile files an installation writes and a failed or cancelled one restores. */
-const RESTORED_FILES = ['package.json', 'pnpm-lock.yaml'] as const
-
 /** The manifest fields an inspection reads for a registry spec. */
 const INSPECT_FIELDS = ['name', 'version', 'description', 'dsh'] as const
 
@@ -118,6 +119,12 @@ class InstallCancelledError extends Error {
   }
 }
 
+/** 提交日志已经落盘，归档失败不能再按未提交事务回滚。 */
+class CommittedTransactionError extends Error {}
+
+/** 提交状态无法判断时保留日志，禁止猜测是否可以回滚。 */
+class IndeterminateTransactionError extends Error {}
+
 /** One installation the manager owns until its call settles. */
 interface InstallControl {
   readonly abort: AbortController
@@ -125,6 +132,13 @@ interface InstallControl {
   phase: 'installing' | 'applying'
   /** The active install's result, shared with clients recovering a lost response. */
   result: Promise<ChangeResult | null>
+}
+
+/** 更新前实际运行的旧插件行；恢复不能仅凭清单存在就报告成功。 */
+interface RunningBundleRow {
+  readonly entryId: string
+  readonly rowId: string
+  readonly name: string
 }
 
 /** A manifest field that is a string, when the manifest carries one. */
@@ -172,7 +186,7 @@ interface UpdateTarget<B> {
  * @returns The bundle, its installed version, and its registry spec; or the refusal's diagnostic.
  */
 function updateRefusal<B extends Pick<BundleInfo, 'name' | 'installed' | 'availability' | 'official' | 'version' | 'source' | 'readOnlyReason'>>(
-  bundle: B | undefined, name: string,
+  bundle: B | undefined, name: string, allowFile = false,
 ): UpdateTarget<B> | string {
   if (bundle === undefined || !bundle.installed || bundle.availability !== 'profile' || bundle.official || bundle.source === undefined) {
     return `${name} is not a third-party package installed in this profile`
@@ -182,6 +196,11 @@ function updateRefusal<B extends Pick<BundleInfo, 'name' | 'installed' | 'availa
   const installed = bundle.version
   if (installed === undefined || semver.valid(installed) === null) return `${bundle.name} declares no semver version`
   const parsed = parsedForRegistry(bundle.source)
+  // 仅显式选择市场时允许自身 file: 依赖切换来源；别名、link 和未知来源不能借此迁移。
+  if (allowFile && bundle.source.startsWith('file:')) {
+    const requested = parseInstallSpec(bundle.name)
+    if (requested.kind === 'registry') return { bundle, installed, parsed: requested }
+  }
   // A protocol in the saved range, such as an `npm:` alias, names another package than the dependency.
   if (parsed.kind !== 'registry' || parsed.name !== bundle.name || parsed.range?.includes(':') === true) {
     return `${bundle.name} is not installed from a registry under its own name`
@@ -276,6 +295,13 @@ function parsedForRegistry(spec: string): ParsedInstallSpec {
   }
 }
 
+/** 作用域 registry 会覆盖 --registry，必须让目标包的作用域跟随本次实际选择的来源。 */
+function scopedRegistryEnvironment(parsed: ParsedInstallSpec, registry: Registry): Record<string, string> {
+  if (registry === null || parsed.kind !== 'registry' || !parsed.name.startsWith('@')) return {}
+  const scope = parsed.name.split('/')[0]
+  return { [`npm_config_${scope}:registry`]: registry }
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Persistent management of the current profile's composition and packages. */
@@ -305,11 +331,6 @@ export class PluginManager extends TypertRemoteService {
   })
   /** Management bundles remain protected if their files become unreadable. */
   private readonly managementBundles = new Set<string>()
-  /**
-   * The registry each package was last installed from by this manager in this process. pnpm verifies lockfile tarball
-   * URLs against its default registry unless they belong to a named registry, so a later removal names it again.
-   */
-  private readonly installedFrom = new Map<string, Registry>()
   private readonly ownerEntryId: string | undefined
   private readonly packageOperations = new Set<Promise<unknown>>()
   private readonly profile: ProfileContext
@@ -618,16 +639,23 @@ export class PluginManager extends TypertRemoteService {
   /** Read the published versions newer than an installed registry package's version, from the first registry that answers.
    * Official bundles follow the DSH version and are not listed.
    * @param name Installed profile dependency name.
-   * @param options The registry asked first; absent, the one the package was installed from in this process, else the configured one.
+   * @param options The installed registry, or an explicit registry for a file dependency's source switch.
    * @param signal Ends the lookups early.
    * @returns At most `versionListLimit` newer versions, newest first, with their tags, deprecation, bundle declaration,
    * and DSH compatibility, and the registry that answered; or why no list could be read, with every registry asked.
    */
   @Remote
   async listVersions(name: string, options?: ListVersionsOptions, signal?: AbortSignal): Promise<PluginVersionList> {
-    const target = updateRefusal((await this.listBundles()).find(bundle => bundle.name === name), name)
+    const target = updateRefusal((await this.listBundles()).find(bundle => bundle.name === name), name, options?.registry != null)
     if (typeof target === 'string') return { status: 'refused', problem: 'not-updatable', reason: target, attempts: [] }
-    const plan = registryPlan(this.registryFor(name, options?.registry), await this.registries())
+    const isFile = target.bundle.source?.startsWith('file:') === true
+    const registry = isFile && options?.registry != null ? normalizeRegistry(options.registry) : this.registryFor(name, target.installed)
+    if (registry === undefined) return { status: 'refused', problem: 'unknown', reason: `Cannot determine the installation source for ${name}`, attempts: [] }
+    if (options?.registry != null && (registry === null || normalizeRegistry(options.registry) !== normalizeRegistry(registry))) {
+      return { status: 'refused', problem: 'unknown', reason: `Requested registry does not match the installation source for ${name}`, attempts: [] }
+    }
+    // 已安装插件只向其自身的来源查询；无法确认来源时不能猜测其他 registry。
+    const plan = [registry]
     const listing = await this.askRegistries(name, VERSION_LIST_FIELDS, plan, target.parsed, signal)
     if (listing.status === 'refused') return listing
     let newer
@@ -639,6 +667,11 @@ export class PluginManager extends TypertRemoteService {
       const spec = `${name}@${published.version}`
       const answer = await this.askRegistries(spec, VERSION_FIELDS, [listing.registry], { kind: 'registry', spec, name }, signal)
       if (answer.status === 'refused') return answer
+      if (isFile && (typeof answer.answer !== 'object' || answer.answer === null ||
+        !('name' in answer.answer) || answer.answer.name !== name ||
+        !('version' in answer.answer) || answer.answer.version !== published.version)) {
+        return { status: 'refused' as const, problem: 'unknown' as const, reason: `Registry metadata does not match ${spec}`, attempts: answer.attempts }
+      }
       const facts = versionFacts(answer.answer, name, published.version)
       let compatibility
       try { compatibility = evaluatePluginCompatibility(facts.manifest, exemptions) }
@@ -663,25 +696,37 @@ export class PluginManager extends TypertRemoteService {
   }
 
   /**
-   * Replace an installed registry bundle with a newer published version. The target is checked on the registry first:
+   * Replace an installed registry or explicitly selected file bundle with a newer published version.
+   * The target is checked on the registry first:
    * it must exist, declare a bundle, and accept the running DSH version, or nothing changes. With HMR the installed
-   * version is removed, so its plugins stop, and the target is installed with the same selection; when that
-   * installation fails or is cancelled, the removed version is installed again from the registry it came from.
+   * version is removed, so its plugins stop, and the target is installed at the same selection position; when that
+   * installation fails or is cancelled, the retained package entry is restored without a registry request.
    * Without HMR the target is installed over the running version and the result reports the restart.
    * @param name Installed profile dependency name.
    * @param version Exact published version newer than the installed one.
    * @param options The registry asked first, as for `listVersions`, and the request id naming the progress and the
    * target installation's logs and cancellation.
-   * @returns The versions, the last step that ran with its result, and the reinstallation when one ran.
+   * @returns The versions, the last step that ran with its result, and the restoration when one ran.
    */
   @Remote
   async updateBundle(name: string, version: string, options?: UpdateBundleOptions): Promise<PluginUpdateResult> {
+    // 从来源校验到恢复完成都持有同一把 Profile 锁，其他进程无法在卸载与重装间插入同名包。
+    return withFileLock(join(this.profile.dir, 'package.json'), async () => {
+      const recovered = await recoverProfileTransaction(this.profile.dir)
+      if (recovered !== 'none') await this.configure(() => this.publishAndReload())
+      return this.updateBundleLocked(name, version, options)
+    }, { waitMs: this.lockWaitMs })
+  }
+
+  /** 调用者持有 Profile 锁；更新期间的各次 change 不再重复获取该锁。 */
+  private async updateBundleLocked(name: string, version: string, options?: UpdateBundleOptions): Promise<PluginUpdateResult> {
+    this.abort.signal.throwIfAborted()
     const requestId = options?.requestId
     const announce = (step: PluginUpdateStep): void => {
       if (requestId !== undefined) this.ownerContext.emit('plugin-manager/update-state', { requestId, step })
     }
     announce('checking')
-    const target = updateRefusal((await this.listBundles()).find(item => item.name === name), name)
+    const target = updateRefusal((await this.listBundles()).find(item => item.name === name), name, options?.registry != null)
     const from = typeof target === 'string' ? '' : target.installed
     const refusedBefore = (error: ManagementError): PluginUpdateResult => ({
       from, to: version, step: 'check',
@@ -693,9 +738,21 @@ export class PluginManager extends TypertRemoteService {
       return refusedBefore({ code: 'invalid-spec', diagnostic: `${version} is not a version newer than the installed ${from}` })
     }
     const spec = `${name}@${version}`
-    const plan = registryPlan(this.registryFor(name, options?.registry), await this.registries())
+    const isFile = bundle.source?.startsWith('file:') === true
+    const registry = isFile && options?.registry != null ? normalizeRegistry(options.registry) : this.registryFor(name, from)
+    if (registry === undefined) return refusedBefore({ code: 'operation-error', diagnostic: `Cannot determine the installation source for ${name}` })
+    if (options?.registry != null && (registry === null || normalizeRegistry(options.registry) !== normalizeRegistry(registry))) {
+      return refusedBefore({ code: 'operation-error', diagnostic: `Requested registry does not match the installation source for ${name}` })
+    }
+    const plan = [registry]
     const checked = await this.askRegistries(spec, VERSION_FIELDS, plan, { kind: 'registry', spec, name })
     if (checked.status === 'refused') return refusedBefore({ code: 'operation-error', diagnostic: checked.reason })
+    // 来源迁移必须核实市场明确返回的身份，不能用查询参数补齐缺失字段。
+    if (isFile && (typeof checked.answer !== 'object' || checked.answer === null ||
+      !('name' in checked.answer) || checked.answer.name !== name ||
+      !('version' in checked.answer) || checked.answer.version !== version)) {
+      return refusedBefore({ code: 'operation-error', diagnostic: `Registry metadata does not match ${spec}` })
+    }
     const facts = versionFacts(checked.answer, name, version)
     if (!facts.bundle) return refusedBefore({ code: 'not-bundle' })
     let compatibility
@@ -705,43 +762,85 @@ export class PluginManager extends TypertRemoteService {
       return refusedBefore({ code: 'incompatible-version', incompatible: [incompatiblePlugin(compatibility)] })
     }
     const { enabled } = bundle
-    // A lock timeout or disposal rejects instead of reporting; it reads as the failed step it is.
+    const selectionIndex = bundleSelection(readProfileManifest('dsh', this.profile.dir)).indexOf(name)
+    const runningRows = enabled ? this.runningBundleRows(name) : []
+    let transaction: ProfileTransaction
+    try { transaction = await beginProfileTransaction(this.profile.dir) }
+    catch (error) {
+      try { await recoverProfileTransaction(this.profile.dir) }
+      catch (restoreError) {
+        error = new AggregateError([error, restoreError], `${messageOf(error)}; transaction recovery failed: ${messageOf(restoreError)}`)
+      }
+      return refusedBefore(managementError(error))
+    }
+    let finishUpdate: () => void = () => {}
+    const completed = new Promise<void>((resolve) => { finishUpdate = resolve })
     const settled = (stage: ChangeResult['stage'], target: string, operation: Promise<ChangeResult>): Promise<ChangeResult> =>
       operation.catch((error: unknown) => ({ changed: false, application: 'failed', stage, target, error: managementError(error) }))
-    const installTarget = (): Promise<ChangeResult> => settled('install', spec, this.installBundle(spec, {
-      saveExact: true, registry: checked.registry, enabled, ...requestId === undefined ? {} : { requestId },
-    }))
-    if (this.ownerContext.get('hmr') === undefined) {
-      announce('installing')
-      return { from, to: version, step: 'install', result: await installTarget() }
+    const restore = async (): Promise<ChangeResult> => {
+      try {
+        const reload = await this.rollbackProfileTransaction(enabled ? name : undefined, runningRows)
+        return { changed: true, application: reload.restartReason === undefined ? 'applied' : 'restart-required',
+          stage: 'install', target: name, bundle: name, version: from, enabled, ...reload }
+      } catch (error) {
+        return { changed: false, application: 'failed', stage: 'install', target: name, error: managementError(error) }
+      }
     }
-    // The removed version is installed again where it came from, else over the configured plan, as its removal asks.
-    const previousRegistry = this.installedFrom.get(name)
-    announce('removing')
-    const removal = await settled('remove', name, this.removeBundle(name))
-    if (removal.application === 'failed' || removal.application === 'cancelled') return { from, to: version, step: 'remove', result: removal }
-    announce('installing')
-    const result = await installTarget()
-    if (result.application !== 'failed' && result.application !== 'cancelled') return { from, to: version, step: 'install', result }
-    announce('restoring')
-    // A target that installed but failed to start is still a dependency; it goes before the removed version returns.
-    if (result.stage === 'enable') await settled('remove', name, this.removeBundle(name))
-    // The reinstallation carries no request id, so cancelling the update cannot leave the package removed.
-    const previous = `${name}@${from}`
-    const restore = await settled('install', previous, this.installBundle(previous, {
-      saveExact: true, enabled, ...previousRegistry === undefined ? {} : { registry: previousRegistry },
-    }))
-    return { from, to: version, step: 'install', result, restore }
+    try {
+      if (this.ownerContext.get('hmr') !== undefined) {
+        announce('removing')
+        const removal = await settled('remove', name, this.removeBundleWithRegistry(name, transaction))
+        if (removal.application === 'failed' || removal.application === 'cancelled') {
+          announce('restoring')
+          return { from, to: version, step: 'remove', result: removal, restore: await restore() }
+        }
+      }
+      announce('installing')
+      const result = await settled('install', spec, this.installBundleLocked(spec, {
+        saveExact: true, registry: checked.registry, enabled, ...requestId === undefined ? {} : { requestId },
+      }, { registry: checked.registry, selectionIndex, transaction, completed }))
+      if (result.application === 'failed' || result.application === 'cancelled') {
+        announce('restoring')
+        return { from, to: version, step: 'install', result, restore: await restore() }
+      }
+      try { await this.commitProfileTransaction(transaction) }
+      catch (error) {
+        const failure: ChangeResult = { ...result, application: 'failed', error: managementError(error) }
+        if (error instanceof CommittedTransactionError || error instanceof IndeterminateTransactionError) {
+          return { from, to: version, step: 'install', result: failure }
+        }
+        announce('restoring')
+        return { from, to: version, step: 'install', result: failure, restore: await restore() }
+      }
+      return { from, to: version, step: 'install', result }
+    } catch (error) {
+      // 未预料的异常也必须在释放锁前恢复；提交结果不明时保留日志，不能猜测回滚。
+      const result: ChangeResult = { changed: false, application: 'failed', stage: 'install', target: spec, error: managementError(error) }
+      if (error instanceof CommittedTransactionError || error instanceof IndeterminateTransactionError) {
+        return { from, to: version, step: 'install', result }
+      }
+      announce('restoring')
+      return { from, to: version, step: 'install', result, restore: await restore() }
+    } finally {
+      finishUpdate()
+      // 对外只发布事务的最终状态，避免客户端把中途卸载当成已完成的变更。
+      this.ownerContext.emit('plugin-manager/changed', { reason: 'install' })
+    }
   }
 
   /**
    * The registry a version listing or an update asks first.
    * @param name The package name.
-   * @param requested The caller's registry, when it named one.
-   * @returns The requested registry, else the one this process last installed the package from, else undefined for the configured one.
+   * @param version The installed package version used to find its lockfile entry.
+   * @returns The recorded or recovered registry, or undefined when the source cannot be identified.
    */
-  private registryFor(name: string, requested: Registry | undefined): Registry | undefined {
-    return requested !== undefined ? requested : this.installedFrom.get(name)
+  private registryFor(name: string, version: string): Registry | undefined {
+    // null 仅表示当时使用了 pnpm 默认源，默认值之后可能改变，不能当作确定的来源。
+    const installedFrom = readInstalledRegistries(this.profile.dir)
+    if (installedFrom.has(name)) return installedFrom.get(name) ?? undefined
+    // 只从当前插件的锁定归档恢复来源；无法识别时不借用其他插件的来源。
+    const locked = readLockedPackageResolution(this.profile.dir, name, version)
+    return locked?.tarball === undefined ? undefined : mubiPluginRegistryFromTarball(locked.tarball)
   }
 
   /**
@@ -761,6 +860,7 @@ export class PluginManager extends TypertRemoteService {
     for (const [index, registry] of plan.entries()) {
       const view = await viewProfilePackage(this.profile.dir, spec, {
         ...this.profile.packageManager ?? { command: this.pnpmCommand },
+        env: { ...this.profile.packageManager?.env, ...scopedRegistryEnvironment(parsed, registry) },
         fields, timeoutMs: this.inspectTimeoutMs, ...signal === undefined ? {} : { signal }, registry,
       })
       const printed = view.stdout.replace(ANSI_SEQUENCE, '').trim()
@@ -824,9 +924,8 @@ export class PluginManager extends TypertRemoteService {
    * repositories get a connection check bounded by githubConnectionTimeoutMs before pnpm starts;
    * only network failures or timeouts stop installation, while pnpm owns authentication and transport fallback. An
    * HTTP(S) Git URL on another host is installed over SSH instead when access probes bounded by gitTransportTimeoutMs
-   * find that only SSH can read it. A run
-   * that fails, is cancelled, or adds a package without a bundle patch restores
-   * `package.json` and `pnpm-lock.yaml` as they were; downloaded files can stay.
+   * find that only SSH can read it. A failed or cancelled operation restores the Profile transaction;
+   * its independent installation unit and downloaded files remain available for diagnosis.
    * @param spec One package spec, including local paths relative to the invocation directory.
    * @param options Whether to activate the installed bundle (defaults to true), the request id a cancellation names,
    * the pending build scripts to allow, whether to save an exact dependency, and the registry asked first.
@@ -834,6 +933,14 @@ export class PluginManager extends TypertRemoteService {
    */
   @Remote
   installBundle(spec: string, options?: InstallBundleOptions): Promise<ChangeResult> {
+    return this.installBundleLocked(spec, options)
+  }
+
+  /** 更新调用方已持锁并确认唯一来源；普通安装仍按配置选择 registry。 */
+  private installBundleLocked(
+    spec: string, options?: InstallBundleOptions,
+    update?: { registry: Registry; selectionIndex: number; transaction: ProfileTransaction; completed: Promise<void> },
+  ): Promise<ChangeResult> {
     const requestId = options?.requestId
     const control: InstallControl = { abort: new AbortController(), phase: 'installing', result: Promise.resolve(null) }
     const stopped = (): boolean => control.abort.signal.aborted || this.abort.signal.aborted
@@ -841,7 +948,8 @@ export class PluginManager extends TypertRemoteService {
     const announce = (phase: PluginInstallProgress['phase'], attempt?: PluginInstallProgress['attempt']): void => {
       if (requestId !== undefined) this.ownerContext.emit('plugin-manager/install-state', { requestId, phase, ...attempt === undefined ? {} : { attempt } })
     }
-    const result = this.change(async (result) => {
+    const result = this.change(async (result, transaction) => {
+      if (transaction === undefined) throw new Error('Installation requires a Profile transaction')
       if (spec.trim() === '' || spec.startsWith('-')) throw new ManagementFailure('invalid-spec')
       if (stopped()) throw new InstallCancelledError()
       const before = readProfileManifest('dsh', this.profile.dir).dependencies ?? {}
@@ -854,97 +962,115 @@ export class PluginManager extends TypertRemoteService {
         await approveBuilds(this.profile.dir, options.approvedBuilds)
         result.approvedBuilds = options.approvedBuilds
       }
-      const files = await this.readRestoredFiles()
-      let name: string
-      let version: string | undefined
-      try {
-        result.registries = []
-        const parsed = parsedForRegistry(spec)
-        const signal = AbortSignal.any([this.abort.signal, control.abort.signal])
-        const env = this.profile.packageManager?.env === undefined ? {} : { env: this.profile.packageManager.env }
-        const connection = checkGithubConnection(parsed, this.profile.dir, {
-          timeoutMs: this.githubConnectionTimeoutMs, outputBytes: this.outputBytes, signal, ...env,
-        })
-        this.packageOperations.add(connection)
-        let connectionFailure: PackageResult | undefined
-        try { connectionFailure = await connection }
-        finally { this.packageOperations.delete(connection) }
-        if (stopped()) throw new InstallCancelledError()
-        if (connectionFailure?.kind === 'network' || connectionFailure?.kind === 'timeout') {
-          result.packageResult = connectionFailure
-          result.failedAt = 'spec-host'
-          throw new Error(connectionFailure.output)
-        }
-        const transport = chooseGitTransport(parsed, this.profile.dir, { timeoutMs: this.gitTransportTimeoutMs, signal, ...env })
-        this.packageOperations.add(transport)
-        let installSpec: string
-        try { installSpec = await transport }
-        finally { this.packageOperations.delete(transport) }
-        if (stopped()) throw new InstallCancelledError()
-        // The last run is the result's; the registries asked stay listed whatever the outcome.
-        const plan = registryPlan(options?.registry, await this.registries())
-        let run: PackageResult | undefined
-        let used: Registry = null
-        for (const [index, registry] of plan.entries()) {
-          if (index > 0) await this.restoreFiles(files)
-          // A stop that landed while the files went back, or before the first run, starts no run with a dead signal.
-          if (stopped()) throw new InstallCancelledError()
-          result.registries.push(registry)
-          used = registry
-          announce('installing', { registry, index: index + 1, total: plan.length })
-          run = await this.runPnpm(['add', installSpec, ...options?.saveExact === true ? ['--save-exact'] : [], ...registryArguments(registry)], control.abort.signal, requestId)
-          result.packageResult = run
-          if (stopped()) throw new InstallCancelledError()
-          // A compatibility refusal is the package's own answer, so no other registry is asked.
-          if (run.incompatible !== undefined) throw new ManagementFailure('incompatible-version', run.incompatible)
-          // A run this manager terminated is not a success, even when pnpm trapped the signal and exited 0.
-          if (run.exitCode === 0 && run.timedOut !== true) break
-          /* v8 ignore next 2 -- runPnpm classifies every run it does not report as succeeded */
-          if (run.kind === undefined) break
-          // What the last failed run could not reach; a later run that succeeds leaves nothing to say.
-          delete result.failedAt
-          // A run this manager terminated got no answer from the registry at all, so no registry explains it.
-          if (run.timedOut === true) break
-          const failedAt = attributeFailure(run.kind, run.output, parsedForRegistry(installSpec))
-          if (failedAt !== 'other') result.failedAt = failedAt
-          if (failedAt !== 'registry' || index === plan.length - 1) break
-        }
-        /* v8 ignore next -- the plan is never empty, so a run always settled */
-        if (run === undefined) throw new Error('no registry was asked')
-        // A terminated run reports no usable exit status, so neither its files nor its bundle are trusted.
-        const succeeded = run.exitCode === 0 && run.timedOut !== true
-        if (succeeded) delete result.failedAt
-        if (!succeeded) {
-          // pnpm-workspace.yaml is not restored, so the names it left undecided, or reported as blocked, are offered for approval.
-          try { result.pendingBuilds = await recordPendingBuilds(this.profile.dir, run.output) }
-          catch (error) {
-            this.ownerContext.logger.warn('Could not read pending build approvals after pnpm failed', error)
-          }
-          throw new Error(run.output)
-        }
-        const after = readProfileManifest('dsh', this.profile.dir).dependencies ?? {}
-        const installed = Object.keys(after).filter(name => before[name] !== after[name])
-        // Without HMR a repeated installation can leave the saved dependency as it was.
-        if (installed.length === 0) {
-          const local = specPackageName(spec, after, this.profile.dir)
-          if (local !== undefined && Object.hasOwn(after, local)) installed.push(local)
-        }
-        const target = installed[0]
-        if (installed.length !== 1 || target === undefined) throw new ManagementFailure('ambiguous-install')
-        name = target
-        const dir = resolveBundleDir('dsh', name, this.profile.installAnchor, this.profile.dir)
-        const manifest = bundleManifest(name, this.profile.dir, this.profile.installAnchor)
-        if (manifest?.dsh?.bundle === undefined) throw new ManagementFailure('not-bundle')
-        const compatibility = evaluatePluginCompatibility(manifest, readProfileVersionExemptions(this.profile.dir))
-        if (compatibility !== undefined && !compatibility.exempted) throw new ManagementFailure('incompatible-version', [incompatiblePlugin(compatibility)])
-        for (const file of bundlePatchPaths(dir, manifest.dsh.bundle)) loadOverlayPatches('dsh', file)
-        version = manifest.version
-        this.installedFrom.set(name, used)
-      } catch (error) {
-        // pnpm has exited by now, so the files it rewrote go back as they were.
-        await this.restoreFiles(files)
-        throw error
+      result.registries = []
+      const parsed = parsedForRegistry(spec)
+      const signal = AbortSignal.any([this.abort.signal, control.abort.signal])
+      const env = this.profile.packageManager?.env === undefined ? {} : { env: this.profile.packageManager.env }
+      const connection = checkGithubConnection(parsed, this.profile.dir, {
+        timeoutMs: this.githubConnectionTimeoutMs, outputBytes: this.outputBytes, signal, ...env,
+      })
+      this.packageOperations.add(connection)
+      let connectionFailure: PackageResult | undefined
+      try { connectionFailure = await connection }
+      finally { this.packageOperations.delete(connection) }
+      if (stopped()) throw new InstallCancelledError()
+      if (connectionFailure?.kind === 'network' || connectionFailure?.kind === 'timeout') {
+        result.packageResult = connectionFailure
+        result.failedAt = 'spec-host'
+        throw new Error(connectionFailure.output)
       }
+      const transport = chooseGitTransport(parsed, this.profile.dir, { timeoutMs: this.gitTransportTimeoutMs, signal, ...env })
+      this.packageOperations.add(transport)
+      let installSpec: string
+      try { installSpec = await transport }
+      finally { this.packageOperations.delete(transport) }
+      if (stopped()) throw new InstallCancelledError()
+      // The last run is the result's; the registries asked stay listed whatever the outcome.
+      // 已确认来源的更新不能把同名包从另一 registry 当作替代品。
+      let availableRegistries: PluginRegistries | undefined
+      let plan: Registry[]
+      if (update === undefined) {
+        availableRegistries = await this.registries()
+        plan = registryPlan(options?.registry, availableRegistries)
+      } else {
+        plan = [update.registry]
+      }
+      let run: PackageResult | undefined
+      let used: Registry = null
+      let unit = ''
+      for (const [index, registry] of plan.entries()) {
+        // 每次尝试使用独立项目，失败留下的状态不能影响下一来源。
+        unit = await createInstallUnit(this.profile.dir)
+        // A stop that landed while the files went back, or before the first run, starts no run with a dead signal.
+        if (stopped()) throw new InstallCancelledError()
+        result.registries.push(registry)
+        used = registry
+        announce('installing', { registry, index: index + 1, total: plan.length })
+        run = await this.runPnpm(['add', installSpec, ...options?.saveExact === true ? ['--save-exact'] : [], ...registryArguments(registry)],
+          control.abort.signal, requestId, unit, scopedRegistryEnvironment(parsedForRegistry(installSpec), registry))
+        result.packageResult = run
+        if (stopped()) throw new InstallCancelledError()
+        // A compatibility refusal is the package's own answer, so no other registry is asked.
+        if (run.incompatible !== undefined) throw new ManagementFailure('incompatible-version', run.incompatible)
+        // A run this manager terminated is not a success, even when pnpm trapped the signal and exited 0.
+        if (run.exitCode === 0 && run.timedOut !== true) break
+        /* v8 ignore next 2 -- runPnpm classifies every run it does not report as succeeded */
+        if (run.kind === undefined) break
+        // What the last failed run could not reach; a later run that succeeds leaves nothing to say.
+        delete result.failedAt
+        // A run this manager terminated got no answer from the registry at all, so no registry explains it.
+        if (run.timedOut === true) break
+        const failedAt = attributeFailure(run.kind, run.output, parsedForRegistry(installSpec))
+        if (failedAt !== 'other') result.failedAt = failedAt
+        if (failedAt !== 'registry' || index === plan.length - 1) break
+      }
+      /* v8 ignore next -- the plan is never empty, so a run always settled */
+      if (run === undefined) throw new Error('no registry was asked')
+      // A terminated run reports no usable exit status, so neither its files nor its bundle are trusted.
+      const succeeded = run.exitCode === 0 && run.timedOut !== true
+      if (succeeded) delete result.failedAt
+      if (!succeeded) {
+        // pnpm-workspace.yaml is not restored, so the names it left undecided, or reported as blocked, are offered for approval.
+        try { result.pendingBuilds = await recordPendingBuilds(this.profile.dir, run.output) }
+        catch (error) {
+          this.ownerContext.logger.warn('Could not read pending build approvals after pnpm failed', error)
+        }
+        throw new Error(run.output)
+      }
+      const after = readProfileManifest('dsh', unit).dependencies ?? {}
+      const installed = Object.keys(after)
+      const target = installed[0]
+      if (installed.length !== 1 || target === undefined) throw new ManagementFailure('ambiguous-install')
+      const name = target
+      // Git 或归档的包名在下载前可能未知；热加载时也不能覆盖正在运行的旧包。
+      if (this.ownerContext.get('hmr') !== undefined && Object.hasOwn(before, name)) {
+        throw new ManagementFailure('already-installed')
+      }
+      const dir = join(unit, 'node_modules', name)
+      const manifest = readProfileManifest('dsh', dir)
+      if (manifest.name !== name || manifest.dsh?.bundle === undefined) throw new ManagementFailure('not-bundle')
+      if (update !== undefined && (parsed.kind !== 'registry' || name !== parsed.name || manifest.version !== parsed.range)) {
+        throw new Error(`Installed package does not match ${spec}`)
+      }
+      const compatibility = evaluatePluginCompatibility(manifest, readProfileVersionExemptions(this.profile.dir))
+      if (compatibility !== undefined && !compatibility.exempted) throw new ManagementFailure('incompatible-version', [incompatiblePlugin(compatibility)])
+      for (const file of bundlePatchPaths(dir, manifest.dsh.bundle)) loadOverlayPatches('dsh', file)
+      const version = manifest.version
+      const saved = after[name] as string
+      // 本地路径由单元目录解析后保存为绝对路径，供 Profile 和其他管理入口识别。
+      const recorded = /^(?:file|link):/.test(saved) ? dependencySpec(name, saved, unit, manifest.name) : saved
+      const source = parsed.kind === 'registry' ? used ?? availableRegistries?.resolved : undefined
+      await recordInstallUnit(unit, name, version, dependencySpec(name, recorded, this.profile.dir, manifest.name), source)
+      if (stopped()) throw new InstallCancelledError()
+      await transaction.switchEntry(name, await realpath(unit), Object.hasOwn(before, name), true)
+      const profileManifest = readProfileManifest('dsh', this.profile.dir)
+      profileManifest.dependencies = { ...profileManifest.dependencies, [name]: recorded }
+      await this.saveProfileManifest(profileManifest, transaction)
+      // 来源只属于目标包；换成本地或 Git 来源时移除该包旧的 registry 记录。
+      const installedFrom = readInstalledRegistries(this.profile.dir)
+      if (source === undefined) installedFrom.delete(name)
+      else installedFrom.set(name, source)
+      await this.saveRegistries(transaction, installedFrom)
       control.phase = 'applying'
       announce('applying')
       result.bundle = name
@@ -952,15 +1078,21 @@ export class PluginManager extends TypertRemoteService {
       result.target = name
       result.stage = 'enable'
       return this.configure(async () => {
-        if (options?.enabled !== false) await this.selectBundle(name, true)
+        if (options?.enabled !== false) await this.selectBundle(name, true, update?.selectionIndex, transaction)
         // Without HMR the replaced package's plugins keep running until the restart the result already reports.
         if (Object.hasOwn(before, name) && this.ownerContext.get('hmr') === undefined) return
         // A selected bundle's own rows must start.
         const selected = bundleSelection(readProfileManifest('dsh', this.profile.dir)).includes(name)
         Object.assign(result, await this.publishAndReload(selected ? this.bundleRows(name).map(row => row.id) : []))
       })
-    }, { stage: 'install', target: spec, enabled: options?.enabled !== false }, 'install')
-    control.result = result
+    }, { stage: 'install', target: spec, enabled: options?.enabled !== false }, 'install', update?.transaction ?? 'new')
+    // 更新的取消和等待必须等到外层事务提交或恢复，不能只等待安装子步骤。
+    control.result = update === undefined ? result : result.then(async (value) => { await update.completed; return value })
+    if (update !== undefined) {
+      void control.result.then(() => { if (requestId !== undefined) this.installs.delete(requestId) },
+        () => { if (requestId !== undefined) this.installs.delete(requestId) })
+      return result
+    }
     return result.finally(() => { if (requestId !== undefined) this.installs.delete(requestId) })
   }
 
@@ -991,44 +1123,48 @@ export class PluginManager extends TypertRemoteService {
     return { status: 'cancelled' }
   }
 
-  /** Unload and remove a profile-owned bundle dependency through dsh plugin's pnpm path; a selected name no
-   * dependency holds is only deselected.
+  /** 卸载目标包并保留其旧入口；没有依赖的已选层仅取消选择。
    * @param name Installed dependency or selected bundle name.
    * @returns Removal diagnostics and the remaining profile state.
    */
   @Remote
   removeBundle(name: string): Promise<ChangeResult> {
-    return this.change(async (result) => {
-      const installed = await this.configure(async () => {
-        const bundle = (await this.listBundles()).find(item => item.name === name)
-        if (bundle === undefined || !bundle.removable) throw new ManagementFailure('not-removable')
-        if (this.ownerContext.get('hmr') === undefined && (this.profile.startedBundles.includes(name)
-          || (bundle.error === undefined && this.bundleRows(name).some(row => [...this.ctx.loader.entries()]
-            .some(entry => entry.options.id === row.id && entry.fiber !== undefined))))) {
-          throw new ManagementFailure('stop-profile')
-        }
-        const contributions = bundle.error === undefined ? this.bundleRows(name) : []
+    return this.removeBundleWithRegistry(name)
+  }
+
+  /** 卸载不访问 registry；所有清单、来源和入口变更写入调用者的事务。 */
+  private removeBundleWithRegistry(name: string, transaction?: ProfileTransaction): Promise<ChangeResult> {
+    return this.change(async (result, current) => {
+      if (current === undefined) throw new Error('Removal requires a Profile transaction')
+      const bundle = (await this.listBundles()).find(item => item.name === name)
+      if (bundle === undefined || !bundle.removable) throw new ManagementFailure('not-removable')
+      const contributions = bundle.error === undefined ? this.bundleRows(name) : []
+      if (this.ownerContext.get('hmr') === undefined && (this.profile.startedBundles.includes(name)
+        || contributions.some(row => [...this.ctx.loader.entries()]
+          .some(entry => entry.options.id === row.id && entry.fiber !== undefined)))) {
+        throw new ManagementFailure('stop-profile')
+      }
+      await this.configure(async () => {
         if (bundle.enabled) {
-          await this.selectBundle(name, false)
+          await this.selectBundle(name, false, undefined, current)
           Object.assign(result, await this.reload())
         }
         if ([...this.ctx.loader.entries()].some(entry => entry.fiber?.uid != null
           && contributions.some(row => row.id === entry.options.id && row.name === entry.options.name))) {
           throw new ManagementFailure('bundle-in-use')
         }
-        return bundle.installed
       })
-      if (!installed) return
-      // `pnpm remove` takes no `--registry` option; the generic configuration flag sets the same setting. A package
-      // installed before this process started is removed with the registry an installation asks first.
-      const registry = this.installedFrom.has(name) ? this.installedFrom.get(name) : this.configuredRegistries.registry
-      result.packageResult = await this.runPnpm(['remove', name, ...typeof registry === 'string' ? [`--config.registry=${registry}`] : []])
-      if (result.packageResult.exitCode !== 0 || result.packageResult.timedOut === true) {
-        throw new Error(result.packageResult.output)
-      }
-      this.installedFrom.delete(name)
+      if (!bundle.installed) return
+      const unit = await createInstallUnit(this.profile.dir)
+      await current.switchEntry(name, await realpath(unit), true, false)
+      const manifest = readProfileManifest('dsh', this.profile.dir)
+      manifest.dependencies = Object.fromEntries(Object.entries(manifest.dependencies ?? {}).filter(([dependency]) => dependency !== name))
+      await this.saveProfileManifest(manifest, current)
+      const installedFrom = readInstalledRegistries(this.profile.dir)
+      installedFrom.delete(name)
+      await this.saveRegistries(current, installedFrom)
       Object.assign(result, await this.configure(() => this.publishAndReload()))
-    }, { stage: 'remove', target: name }, 'remove')
+    }, { stage: 'remove', target: name }, 'remove', transaction ?? 'new')
   }
 
   /** The rows a bundle's patch inserts and the existing rows it changes; an unreadable patch throws. */
@@ -1066,14 +1202,16 @@ export class PluginManager extends TypertRemoteService {
 
   /** Run one pnpm command in the profile, streaming its output as install-log chunks. */
   private async runPnpm(
-    args: readonly string[], signal?: AbortSignal, requestId?: PluginInstallRequestId,
+    args: readonly string[], signal?: AbortSignal, requestId?: PluginInstallRequestId, dir = this.profile.dir,
+    registryEnv: Readonly<Record<string, string>> = {},
   ): Promise<PackageResult> {
     const jobId = randomUUID()
     const argv = ['pnpm', ...args]
-    const cwd = this.profile.dir
+    const cwd = dir
     const identity = requestId === undefined ? {} : { requestId }
-    const task = runProfilePnpm({ ...this.profile, profile: this.profile.name }, args, {
+    const task = runProfilePnpm({ ...this.profile, profile: this.profile.name, dir }, args, {
       execution: 'service', ...this.profile.packageManager ?? { command: this.pnpmCommand },
+      env: { ...this.profile.packageManager?.env, ...registryEnv },
       signal: signal === undefined ? this.abort.signal : AbortSignal.any([this.abort.signal, signal]),
       outputBytes: this.outputBytes, activateNewBundles: false, idleTimeoutMs: this.idleTimeoutMs,
       lookupTimeoutMs: this.inspectTimeoutMs,
@@ -1101,25 +1239,7 @@ export class PluginManager extends TypertRemoteService {
     }
   }
 
-  /** The profile files an installation may rewrite, as they are now; absent files read as undefined. */
-  private async readRestoredFiles(): Promise<Map<string, string | undefined>> {
-    const files = new Map<string, string | undefined>()
-    for (const name of RESTORED_FILES) {
-      const path = join(this.profile.dir, name)
-      files.set(path, existsSync(path) ? await readFile(path, 'utf8') : undefined)
-    }
-    return files
-  }
-
-  /** Put the profile files back; pnpm has exited by the time this runs. */
-  private async restoreFiles(files: Map<string, string | undefined>): Promise<void> {
-    for (const [path, content] of files) {
-      if (content === undefined) await rm(path, { force: true })
-      else await writeFileAtomic(path, content, { mode: 0o600 })
-    }
-  }
-
-  private async selectBundle(name: string, enabled: boolean): Promise<void> {
+  private async selectBundle(name: string, enabled: boolean, insertAt?: number, transaction?: ProfileTransaction): Promise<void> {
     const manifest = readProfileManifest('dsh', this.profile.dir)
     const previous = bundleSelection(manifest)
     if (enabled || !previous.includes(name)) {
@@ -1134,10 +1254,14 @@ export class PluginManager extends TypertRemoteService {
     if (!enabled && previous.includes(name)) {
       if (this.protectsManager(name)) throw new ManagementFailure('management-required')
     }
-    const bundles = enabled ? [...previous, ...previous.includes(name) ? [] : [name]] : previous.filter(item => item !== name)
+    const bundles = enabled ? [...previous] : previous.filter(item => item !== name)
+    if (enabled && !previous.includes(name)) {
+      // 更新会暂时移除层；恢复到原位置才能保持配置覆盖顺序。
+      bundles.splice(insertAt === undefined || insertAt < 0 ? bundles.length : Math.min(insertAt, bundles.length), 0, name)
+    }
     if (JSON.stringify(previous) === JSON.stringify(bundles)) return
     manifest.dsh = { ...manifest.dsh, profile: { ...manifest.dsh?.profile, bundles } }
-    await saveManifest(this.profile.dir, manifest)
+    await this.saveProfileManifest(manifest, transaction)
     if (enabled) this.protectsManager(name)
   }
 
@@ -1146,6 +1270,17 @@ export class PluginManager extends TypertRemoteService {
     if (info?.dsh?.bundle === undefined) return []
     const dir = resolveBundleDir('dsh', name, this.profile.installAnchor, this.profile.dir)
     return flatten(composeEntries([bundlePatchPaths(dir, info.dsh.bundle).flatMap(file => loadOverlayPatches('dsh', file))]))
+  }
+
+  /** 捕获变更前真实运行的本层行，后续校验同一 Loader 行及插件名称。 */
+  private runningBundleRows(name: string): RunningBundleRow[] {
+    const rows = this.bundleRows(name)
+    return [...this.ctx.loader.entries()].flatMap((entry) => {
+      if (entry.fiber?.state !== FiberState.ACTIVE) return []
+      // 后续配置层可能替换模块名；恢复时仍需保护该行更新前实际运行的实现。
+      if (!rows.some(row => row.id === entry.options.id)) return []
+      return [{ entryId: entry.id, rowId: entry.options.id, name: entry.options.name }]
+    })
   }
 
   private protectsManager(name: string): boolean {
@@ -1209,22 +1344,89 @@ export class PluginManager extends TypertRemoteService {
     return restart === undefined ? { warnings } : { warnings, restartReason: restart }
   }
 
+  /** 清单在包事务中只能通过日志写入；其他配置操作沿用现有原子保存。 */
+  private async saveProfileManifest(manifest: ProfileManifest, transaction?: ProfileTransaction): Promise<void> {
+    if (transaction === undefined) return saveManifest(this.profile.dir, manifest)
+    await transaction.write('manifest', `${JSON.stringify(manifest, undefined, 2)}\n`)
+  }
+
+  /** 写入前由调用者在 Profile 锁内读取最新来源，避免覆盖其他管理器的记录。 */
+  private async saveRegistries(transaction: ProfileTransaction, registries: ReadonlyMap<string, Registry>): Promise<void> {
+    const document = Object.fromEntries([...registries].sort(([left], [right]) => left.localeCompare(right)))
+    await transaction.write('registries', `${JSON.stringify(document, undefined, 2)}\n`)
+  }
+
+  /** 区分提交前失败与提交后归档失败；状态不明时保留日志供后续检查。 */
+  private async commitProfileTransaction(transaction: ProfileTransaction): Promise<void> {
+    try { await transaction.commit() }
+    catch (error) {
+      let status: unknown
+      try {
+        const journal: unknown = JSON.parse(await readFile(join(this.profile.dir, '.plugin-manager', 'transaction.json'), 'utf8'))
+        if (typeof journal === 'object' && journal !== null && 'status' in journal) status = journal.status
+      } catch (readError) {
+        throw new IndeterminateTransactionError(`Transaction commit outcome is unknown: ${messageOf(error)}; journal: ${messageOf(readError)}`)
+      }
+      if (status === 'committed') throw new CommittedTransactionError(`Transaction was committed, but archiving failed: ${messageOf(error)}`)
+      if (status !== 'pending') throw new IndeterminateTransactionError(`Transaction commit outcome is unknown: ${messageOf(error)}`)
+      throw error
+    }
+  }
+
+  /** 在同一 Profile 锁内回滚持久状态，并让运行中的 HMR 重新加载恢复后的层。 */
+  private async rollbackProfileTransaction(requiredBundle?: string, previouslyRunning: readonly RunningBundleRow[] = []): Promise<Reload> {
+    const recovered = await recoverProfileTransaction(this.profile.dir)
+    if (recovered !== 'rolled-back') throw new Error(`Expected a pending transaction to roll back, got ${recovered}`)
+    if (this.abort.signal.aborted) return { warnings: [] }
+    const requiredIds = requiredBundle !== undefined && bundleSelection(readProfileManifest('dsh', this.profile.dir)).includes(requiredBundle)
+      ? this.bundleRows(requiredBundle).map(row => row.id) : []
+    return this.configure(async () => {
+      // HMR 的重组负责先发布恢复后的解析映射，再加载旧层；不能仅以文件回滚判断成功。
+      const reload = await this.publishAndReload(requiredIds)
+      const entries = [...this.ctx.loader.entries()]
+      const missing = previouslyRunning.filter(row => !entries.some(entry => entry.id === row.entryId
+        && entry.options.id === row.rowId && entry.options.name === row.name && entry.fiber?.state === FiberState.ACTIVE))
+      if (missing.length > 0) {
+        throw new Error(`Restored plugins are not running: ${missing.map(row => `${row.entryId} (${row.name})`).join(', ')}`)
+      }
+      return reload
+    })
+  }
+
   private async change(
-    operation: (result: ChangeResult) => Promise<ChangeResult['application'] | void>,
+    operation: (result: ChangeResult, transaction?: ProfileTransaction) => Promise<ChangeResult['application'] | void>,
     request: Pick<ChangeResult, 'stage' | 'target' | 'enabled'>,
-    reason: PluginChange['reason'],
+    reason: PluginChange['reason'], transactionMode?: 'new' | ProfileTransaction,
   ): Promise<ChangeResult> {
-    return withFileLock(join(this.profile.dir, 'package.json'), async () => {
+    const apply = async (): Promise<ChangeResult> => {
       this.abort.signal.throwIfAborted()
+      if (typeof transactionMode !== 'object') {
+        const recovered = await recoverProfileTransaction(this.profile.dir)
+        if (recovered !== 'none') await this.configure(() => this.publishAndReload())
+      }
       const before = this.diskState()
       const result: ChangeResult = { ...request, changed: false,
         ...this.ownerContext.get('hmr') !== undefined ? { application: 'applied' } : { application: 'restart-required', restartReason: 'no-hmr' } }
+      let transaction = typeof transactionMode === 'object' ? transactionMode : undefined
       try {
-        const outcome = await operation(result)
+        if (transactionMode === 'new') transaction = await beginProfileTransaction(this.profile.dir)
+        const outcome = await operation(result, transaction)
         if (outcome !== undefined) result.application = outcome
         // A reload that waits for a restart leaves the change saved but not applied.
         else if (result.application === 'applied' && result.restartReason !== undefined) result.application = 'restart-required'
+        if (transactionMode === 'new' && transaction !== undefined) await this.commitProfileTransaction(transaction)
       } catch (error) {
+        if (transactionMode === 'new' && !(error instanceof CommittedTransactionError) && !(error instanceof IndeterminateTransactionError)) {
+          try {
+            if (transaction !== undefined) await this.rollbackProfileTransaction(request.stage === 'remove' ? request.target : undefined)
+            else {
+              // 创建事务中途也可能已经发布日志；只有持锁恢复后才能向调用方返回失败。
+              const recovered = await recoverProfileTransaction(this.profile.dir)
+              if (recovered !== 'none' && !this.abort.signal.aborted) await this.configure(() => this.publishAndReload())
+            }
+          }
+          catch (restoreError) { error = new AggregateError([error, restoreError], `${messageOf(error)}; transaction recovery failed: ${messageOf(restoreError)}`) }
+        }
         if (error instanceof InstallCancelledError) {
           result.application = 'cancelled'
         } else {
@@ -1234,13 +1436,15 @@ export class PluginManager extends TypertRemoteService {
       }
       if (result.application !== 'restart-required') delete result.restartReason
       result.changed = before !== this.diskState()
-      this.ownerContext.emit('plugin-manager/changed', { reason })
+      if (typeof transactionMode !== 'object') this.ownerContext.emit('plugin-manager/changed', { reason })
       return result
-    }, { waitMs: this.lockWaitMs })
+    }
+    return typeof transactionMode === 'object' ? apply() : withFileLock(join(this.profile.dir, 'package.json'), apply, { waitMs: this.lockWaitMs })
   }
 
   private diskState(): string {
-    return ['package.json', 'cordis.patch.yml', 'pnpm-workspace.yaml', PROFILE_COMPATIBILITY_FILENAME].map((file) => {
+    return ['package.json', 'pnpm-lock.yaml', 'cordis.patch.yml', 'pnpm-workspace.yaml', PROFILE_COMPATIBILITY_FILENAME,
+      '.plugin-manager/registries.json'].map((file) => {
       try { return readFileSync(join(this.profile.dir, file), 'utf8') }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ''

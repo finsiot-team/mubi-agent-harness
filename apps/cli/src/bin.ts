@@ -54,7 +54,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
     }
     case 'dump-config': {
       const { runDumpConfig } = await import('./dump-config.ts')
-      runDumpConfig(
+      await runDumpConfig(
         invocation.profile,
         invocation.defaultOnly,
         invocation.patches,

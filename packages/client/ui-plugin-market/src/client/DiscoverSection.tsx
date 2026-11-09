@@ -75,6 +75,14 @@ function installable(compatibility: MarketCompatibility): boolean {
   return compatibility.compatible || compatibility.exempted
 }
 
+/** Carry the market's exact version and registry into the installed-bundle update flow. */
+function updateTarget(version: MarketListingVersion | undefined): { version: string; registry: string | null } | undefined {
+  // 只传递市场明确声明的 npm 来源；Git 和未指定 registry 的条目不能推断目标。
+  return version === undefined || version.source.type !== 'npm' || !installable(version.compatibility) || version.install.registry === undefined
+    ? undefined
+    : { version: version.version, registry: version.install.registry }
+}
+
 function formatDate(timestamp: number, language: string, style: 'medium' | 'long'): string {
   return new Intl.DateTimeFormat(language, { dateStyle: style }).format(new Date(timestamp * 1000))
 }
@@ -85,12 +93,13 @@ function EntryAction({ entry, title, t, onInstall, onOpenInstalled }: {
   readonly title: string
   readonly t: Translate
   readonly onInstall: (version: MarketListingVersion) => void
-  readonly onOpenInstalled: () => void
+  readonly onOpenInstalled: (version?: MarketListingVersion) => void
 }): ReactNode {
   const { status } = entry.installation
   if (status !== 'not-installed') {
     return (
-      <Button variant="ghost" size="sm" aria-label={t('openInstalled', { name: title })} onClick={onOpenInstalled}>
+      <Button variant="ghost" size="sm" aria-label={t('openInstalled', { name: title })}
+        onClick={() => { onOpenInstalled(status === 'update-available' ? presentedVersion(entry) : undefined) }}>
         {t(status === 'update-available' ? 'statusUpdate' : status === 'provided' ? 'statusProvided' : 'statusInstalled')}
       </Button>
     )
@@ -116,7 +125,7 @@ function EntryCard({ entry, t, face, language, labels, onOpen, onInstall, onOpen
   readonly labels: readonly DisplayDeclaration<unknown>[]
   readonly onOpen: () => void
   readonly onInstall: (version: MarketListingVersion) => void
-  readonly onOpenInstalled: () => void
+  readonly onOpenInstalled: (version?: MarketListingVersion) => void
 }): ReactNode {
   const title = entryTitle(entry, face)
   const version = presentedVersion(entry)
@@ -194,7 +203,7 @@ function EntryDetail({ entry, listing, t, face, hooks, language, onBack, onInsta
   readonly language: string
   readonly onBack: () => void
   readonly onInstall: (version: MarketListingVersion) => void
-  readonly onOpenInstalled: () => void
+  readonly onOpenInstalled: (version?: MarketListingVersion) => void
 }): ReactNode {
   const title = entryTitle(entry, face)
   const version = presentedVersion(entry)
@@ -402,7 +411,7 @@ function Browser({ state, listing, t, face, hooks, language, onInstall, openPack
   readonly hooks: Pick<DiscoverSectionProps, 'useDetails' | 'useLocale'>
   readonly language: string
   readonly onInstall: (choice: InstallChoice) => void
-  readonly openPackage: (name: string) => void
+  readonly openPackage: (name: string, update?: { version: string; registry: string | null }) => void
 }): ReactNode {
   const { query, value } = listing
   const [text, setText] = useState(query.text)
@@ -423,7 +432,8 @@ function Browser({ state, listing, t, face, hooks, language, onInstall, openPack
   if (openEntry !== undefined && value !== null) {
     return (
       <EntryDetail entry={openEntry} listing={value} t={t} face={face} hooks={hooks} language={language} onBack={() => { setOpened(null) }}
-        onInstall={(version) => { onInstall({ entry: openEntry, version }) }} onOpenInstalled={() => { openPackage(openEntry.name) }} />
+        onInstall={(version) => { onInstall({ entry: openEntry, version }) }}
+        onOpenInstalled={(version) => { openPackage(openEntry.name, updateTarget(version)) }} />
     )
   }
   const selected = state.indexes.find(index => index.url === listing.url) ?? { url: listing.url }
@@ -542,7 +552,7 @@ function Browser({ state, listing, t, face, hooks, language, onInstall, openPack
                 {value.entries.map(entry => (
                   <EntryCard key={entry.name} entry={entry} t={t} face={face} language={language} labels={declarations.labels}
                     onOpen={() => { setOpened(entry) }} onInstall={(version) => { onInstall({ entry, version }) }}
-                    onOpenInstalled={() => { openPackage(entry.name) }} />
+                    onOpenInstalled={(version) => { openPackage(entry.name, updateTarget(version)) }} />
                 ))}
               </ul>
               {value.nextOffset === null

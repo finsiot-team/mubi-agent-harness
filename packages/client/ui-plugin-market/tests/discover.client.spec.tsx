@@ -66,7 +66,9 @@ const LISTING: MarketSearchResult = {
     entry('dsh-b', { installation: { status: 'installed', installedVersion: '1.0.0' } }, { category: 'themes', labels: ['official'], sortKeys: { downloads: 9 } }, {
       publishTimestamp: 1790000000, source: { type: 'git', url: 'https://github.com/o/r', commit: COMMIT, path: 'packages/b' },
     }),
-    entry('dsh-c', { installation: { status: 'update-available', installedVersion: '0.9.0' }, repository: { url: 'https://git.example/o/c' } }),
+    entry('dsh-c', { installation: { status: 'update-available', installedVersion: '0.9.0' }, repository: { url: 'https://git.example/o/c' } }, {}, {
+      source: { type: 'npm', registry: 'https://r.example/' }, install: { spec: 'dsh-c@1.0.0', registry: 'https://r.example/' },
+    }),
     entry('dsh-f', { installation: { status: 'provided' } }, {}, { source: { type: 'git', url: 'https://github.com/o/f', commit: COMMIT } }),
     entry('dsh-g', {}, {}, { compatibility: { ...INCOMPATIBLE, exempted: false } }),
     entry('dsh-h', {}, {}, { compatibility: { ...INCOMPATIBLE, exempted: true } }),
@@ -112,6 +114,33 @@ const openMenu = (name: RegExp | string): void => { fireEvent.click(screen.getBy
 const pick = (name: string): void => { fireEvent.click(screen.getByRole('menuitem', { name: new RegExp(name) })) }
 
 describe('DiscoverSection', () => {
+  it('carries the Mubi camera 0.1.3 market version from its detail page to the installed bundle', () => {
+    const name = '@mubi-agent-plugins/edge-memory-mcp'
+    const registry = 'http://mubi.example/api/agent-plugin-source/registry/'
+    const { answer, openPackage } = renderTab()
+    const version = release(name, '0.1.3', { source: { type: 'npm', registry }, install: { spec: `${name}@0.1.3`, registry } })
+    answer(INITIAL_QUERY, { entries: [{ ...entry(name), versions: [version], defaultVersion: '0.1.3',
+      installation: { status: 'update-available', installedVersion: '0.1.1' } }] })
+    fireEvent.click(card(name).getByRole('button', { name: `View ${name}` }))
+    fireEvent.click(screen.getByRole('button', { name: `View ${name} in Installed` }))
+    expect(openPackage).toHaveBeenCalledWith(name, { version: '0.1.3', registry })
+  })
+
+  it('passes only a compatible npm candidate with an explicit market registry', () => {
+    const { answer, openPackage } = renderTab()
+    const versions: Partial<MarketListingVersion>[] = [
+      { source: { type: 'git', url: 'https://github.com/o/r', commit: COMMIT } },
+      { source: { type: 'npm' }, install: { spec: 'dsh-c@1.0.0' } },
+      { source: { type: 'npm', registry: 'https://r.example/' }, install: { spec: 'dsh-c@1.0.0', registry: 'https://r.example/' },
+        compatibility: { ...INCOMPATIBLE, exempted: false } },
+    ]
+    for (const version of versions) {
+      answer(INITIAL_QUERY, { entries: [entry('dsh-c', { installation: { status: 'update-available', installedVersion: '0.9.0' } }, {}, version)] })
+      fireEvent.click(card('dsh-c').getByRole('button', { name: 'View dsh-c in Installed' }))
+      expect(openPackage).toHaveBeenLastCalledWith('dsh-c', undefined)
+    }
+  })
+
   it('shows the list skeleton until the sources are read, and a retry when they cannot be', () => {
     const { actions, set } = renderTab({ status: 'loading' })
     expect(actions.ensure).toHaveBeenCalledOnce()
@@ -152,7 +181,8 @@ describe('DiscoverSection', () => {
     for (const [name, label] of [['dsh-b', en.statusInstalled], ['dsh-c', en.statusUpdate], ['dsh-f', en.statusProvided]] as const) {
       fireEvent.click(card(name).getByRole('button', { name: `View ${name} in Installed` }))
       expect(card(name).getByText(label)).toBeTruthy()
-      expect(openPackage).toHaveBeenLastCalledWith(name)
+      expect(openPackage).toHaveBeenLastCalledWith(name,
+        name === 'dsh-c' ? { version: '1.0.0', registry: 'https://r.example/' } : undefined)
     }
     // An incompatible entry cannot be installed; an exempted one can, and its dialog says why.
     fireEvent.click(card('dsh-g').getByRole('button', { name: 'Install dsh-g' }))
@@ -305,7 +335,7 @@ describe('DiscoverSection', () => {
     expect(git.queryByRole('link')).toBeNull()
     for (const value of ['https://github.com/o/r', COMMIT, 'packages/b', 'Themes']) expect(git.getByText(value)).toBeTruthy()
     fireEvent.click(git.getByRole('button', { name: 'View dsh-b in Installed' }))
-    expect(openPackage).toHaveBeenCalledWith('dsh-b')
+    expect(openPackage).toHaveBeenCalledWith('dsh-b', undefined)
     fireEvent.click(git.getByRole('button', { name: en.backToList }))
     fireEvent.click(card('dsh-g').getByRole('button', { name: 'View dsh-g' }))
     expect(screen.getAllByText('This version is not compatible with the running DSH 0.2.0; it requires DSH 0.1.0.')).toHaveLength(2)

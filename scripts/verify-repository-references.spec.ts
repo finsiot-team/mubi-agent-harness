@@ -72,6 +72,29 @@ describe('unique object-name prefix search', () => {
 })
 
 describe('maintained repository reference policy', () => {
+  it('distinguishes uv artifact byte sizes from string and comment references to numeric commits', () => {
+    const numericCommit = String(6_344_383)
+    const commits = new Set([numericCommit])
+    const record = `{ url = "https://example.invalid/wheel.whl", size = ${numericCommit}, hash = "sha256:fixture" }`
+    expect(findRepositoryReferences('python/sdk/uv.lock', record, commits)).toEqual([])
+    expect(findRepositoryReferences('uv.lock', `size = ${numericCommit}`, commits)).toEqual([])
+    for (const source of [
+      `size = "${numericCommit}"`,
+      `source = "example, size = ${numericCommit}, end"`,
+      `source = 'example, size = ${numericCommit}, end'`,
+      `# size = ${numericCommit}`,
+      `{ url = "https://example.invalid/${numericCommit}", size = ${numericCommit} }`,
+    ]) {
+      expect(findRepositoryReferences('python/sdk/uv.lock', source, commits)).toEqual([
+        { file: 'python/sdk/uv.lock', line: 1, kind: 'commit-hash' },
+      ])
+    }
+    expect(findRepositoryReferences('notes.md', `size = ${numericCommit}`, commits)).toHaveLength(1)
+    expect(findRepositoryReferences('python/sdk/uv.lock', `${record}\n${organizationUrl}`, commits)).toEqual([
+      { file: 'python/sdk/uv.lock', line: 2, kind: 'organization-url' },
+    ])
+  })
+
   it('permits only the independent kit repository and its source URLs', () => {
     for (const suffix of ['', '.git', '/tree/main/packages/entry']) {
       expect(findRepositoryReferences('package.json', `${organizationUrl}/libreoffice-kit${suffix}`, new Set())).toEqual([])

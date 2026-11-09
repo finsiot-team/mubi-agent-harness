@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import {
-  boot, composeEntries, createRuntimeResolution,
+  boot, composeEntries, createRuntimeResolution, loadProfileDirectory,
   PluginPackages, type Profile,
 } from '@deepseek-ai/dsh-app-boot'
 import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
@@ -19,6 +19,7 @@ vi.mock('@deepseek-ai/dsh-app-boot', async (importOriginal) => {
     ...actual,
     boot: vi.fn(),
     createRuntimeResolution: vi.fn(actual.createRuntimeResolution),
+    loadProfileDirectory: vi.fn(actual.loadProfileDirectory),
     installFailLoud: vi.fn(),
   }
 })
@@ -64,10 +65,11 @@ describe('runProfile with an application-owned profile', () => {
       name: 'desktop', dir: home, patchPath: join(home, 'cordis.patch.yml'),
       patches: [], layers: [],
     }
+    vi.mocked(loadProfileDirectory).mockReturnValue(profile)
     try {
       const application = runProfile({
         environment: createLaunchEnvironmentSnapshot([]), profile: 'desktop', patchFiles: [], args: ['--no-open'],
-        resolvedProfile: { profile, installAnchor: join(home, 'runtime/package.json') },
+        resolvedProfile: { dir: home, installAnchor: join(home, 'runtime/package.json') },
       })
       if (stage === 'both-cleanups') {
         await expect(application).rejects.toMatchObject({ errors: [failure, { errors: [treeCleanupFailure, cleanupFailure] }] })
@@ -132,8 +134,9 @@ describe('runProfile with an application-owned profile', () => {
         ] }],
       }],
     }
+    vi.mocked(loadProfileDirectory).mockReturnValue(profile)
     const environment = createLaunchEnvironmentSnapshot([{ source: 'process', values: { HTTPS_PROXY: 'http://localhost:8080' } }])
-    const runtime = { profile, installAnchor: join(home, 'runtime/package.json') }
+    const runtime = { dir: home, installAnchor: join(home, 'runtime/package.json') }
     try {
       const { shutdown } = await runProfile({
         environment, profile: 'desktop', resolvedProfile: runtime,

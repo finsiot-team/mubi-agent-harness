@@ -1720,6 +1720,36 @@ describe('runtime resolution', { concurrent: false }, () => {
     expect(createRequire(parentPath).resolve('linked-lib')).toBe(join(realpathSync.native(link), 'index.cjs'))
   })
 
+  it('resolves a reinstalled profile-local link to its new isolated target', async () => {
+    const f = fixture()
+    const first = join(f.profile.dir, '.plugin-manager', 'isolated', 'first', 'node_modules', 'isolated-addon')
+    const second = join(f.profile.dir, '.plugin-manager', 'isolated', 'second', 'node_modules', 'isolated-addon')
+    pkg(first, 'isolated-addon', 1)
+    pkg(second, 'isolated-addon', 2)
+    file(join(second, 'index.js'), 'export const marker = 99\n')
+    file(join(second, 'package.json'), JSON.stringify({ name: 'isolated-addon', type: 'module', exports: { import: './new.js', require: './new.cjs' } }))
+    file(join(second, 'new.js'), 'export const marker = 2\n')
+    file(join(second, 'new.cjs'), 'module.exports = { marker: 2 }\n')
+    const link = join(f.profile.dir, 'node_modules', 'isolated-addon')
+    mkdirSync(dirname(link), { recursive: true })
+    symlinkSync(first, link, process.platform === 'win32' ? 'junction' : 'dir')
+    const parentPath = join(f.profile.dir, 'entry.mjs')
+    file(parentPath, '')
+    const parent = pathToFileURL(parentPath).href
+    const base = await resolutionOf(f)
+    const installed = { ...base, localPackageNames: ['isolated-addon'] }
+    const registration = installRuntimeInterception(installed)
+    registrations.push(registration)
+    expect((await importFrom('isolated-addon', parent)).marker).toBe(1)
+    expect(createRequire(parentPath).resolve('isolated-addon')).toBe(join(realpathSync(first), 'index.cjs'))
+    unlinkSync(link)
+    registration.replace({ ...base, localPackageNames: [] })
+    symlinkSync(second, link, process.platform === 'win32' ? 'junction' : 'dir')
+    registration.replace(installed)
+    expect((await importFrom('isolated-addon', parent)).marker).toBe(2)
+    expect(createRequire(parentPath).resolve('isolated-addon')).toBe(join(realpathSync(second), 'new.cjs'))
+  })
+
   it('rejects a retained profile package moved to another directory, and maps it there once it was removed', async () => {
     const f = fixture()
     const firstDir = join(f.root, 'bundle-a', 'node_modules', 'private-lib')

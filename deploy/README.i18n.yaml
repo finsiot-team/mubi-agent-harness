@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write deploy/README.md
+/harness-development-packaging-and-server-operation:
+  en: 1c83dbfd29cf1eef
+  zh: 4414bfdba821d8e8
+/harness-development-packaging-and-server-operation/local-source-development:
+  en: c16d349f0ab73ccb
+  zh: 405b1fb8622f6ef9
+/harness-development-packaging-and-server-operation/build-a-target-platform-runtime-package:
+  en: da87f3f669b66630
+  zh: d06a2c1ddf168db6
+/harness-development-packaging-and-server-operation/first-server-run:
+  en: 2382a31591dd4ffe
+  zh: 6843c31890e5f28b
+/harness-development-packaging-and-server-operation/install-mubiagent-from-the-plugin-market:
+  en: 94c53c9f8f681674
+  zh: 63748b358d603fba
+/harness-development-packaging-and-server-operation/edge-query-configuration:
+  en: 14bb1c30d6b2805c
+  zh: eedd59011c6f58e6
+/harness-development-packaging-and-server-operation/server-service-management:
+  en: e4c958b356661364
+  zh: 1d739a458cab5dde
+/harness-development-packaging-and-server-operation/optional-nginx-entry:
+  en: fa71e9219eff29cd
+  zh: 2cf88461275c10f7
+/harness-development-packaging-and-server-operation/upgrades-relocation-and-shared-data:
+  en: 5e601b3364cd01d4
+  zh: 55c24419356c761c

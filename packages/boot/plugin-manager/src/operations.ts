@@ -1,8 +1,8 @@
 /** Shared profile package operations used by dsh plugin and the running manager. */
 import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, open, rm } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { lstat, mkdir, mkdtemp, open, readlink, realpath, rm } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { execa } from 'execa'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
@@ -547,14 +547,90 @@ export async function runPluginCommand(
   context: PackageOperationContext, args: readonly string[], options: PackageOperationOptions,
 ): Promise<PackageResult> {
   const dir = context.dir ?? resolveProfileDir(context.profile, context.home)
-  await mkdir(dir, { recursive: true })
+  if (context.profile !== 'desktop') await mkdir(dir, { recursive: true })
   return withFileLock(join(dir, 'package.json'), async () => {
+    if (context.profile === 'desktop' && !existsSync(join(dir, 'package.json'))) {
+      throw new Error('Open DeepSeek Harness Desktop once to initialize its profile, then fully quit it before running dsh plugin --profile desktop.')
+    }
+    let isolated = false
+    if (options.execution === 'cli' && existsSync(join(dir, 'package.json'))) {
+      const dependencies = directDependencies(readProfileManifest('dsh', dir))
+      // 缺失部分保留字面路径，已存在的祖先仍需规范化，以识别系统路径或目录链接。
+      const canonicalParent = async (path: string): Promise<string> => {
+        let current = path
+        const missing: string[] = []
+        for (;;) {
+          try { return join(await realpath(current), ...missing) } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+            const parent = dirname(current)
+            if (parent === current) throw error
+            missing.unshift(basename(current))
+            current = parent
+          }
+        }
+      }
+      for (const name of Object.keys(dependencies)) {
+        const entry = join(dir, 'node_modules', name)
+        try {
+          if (!(await lstat(entry)).isSymbolicLink()) continue
+          const target = resolve(dirname(entry), await readlink(entry))
+          // 即使目标已丢失，也要保护指向隔离目录的入口，防止 pnpm 覆盖并妨碍恢复。
+          const root = resolve(dir, '.plugin-manager', 'isolated')
+          const [isolatedRoot, targetParent] = await Promise.all([
+            canonicalParent(root), canonicalParent(dirname(target)),
+          ])
+          let resolvedTarget: string | undefined
+          try { resolvedTarget = await realpath(target) } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          }
+          // 包入口本身也可能是符号链接，因此同时检查字面路径和最终解析路径。
+          const within = (base: string, path: string): boolean => {
+            const inside = relative(base, path)
+            return inside === '' || (inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside))
+          }
+          const pointsInside = within(root, target) || within(isolatedRoot, join(targetParent, basename(target)))
+            || (resolvedTarget !== undefined && within(isolatedRoot, resolvedTarget))
+          if (pointsInside) {
+            isolated = true
+            break
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+      }
+      if (isolated) {
+        const [command, ...arguments_] = args
+        const queries = new Set(['list', 'ls', 'la', 'll', 'why', 'outdated', 'view', 'info', 'show', 'search', 'root', 'bin', 'audit'])
+        const flags = new Set(['--json', '--parseable', '--long', '-l', '--prod', '-P', '--dev', '-D', '--optional', '--no-optional', '--global', '-g', '--recursive', '-r', '--only-projects', '--no-color', '--color', '--latest'])
+        let rest = arguments_
+        let readOnly = (command === '--version' || command === '-v') ? rest.length === 0 : command !== undefined && queries.has(command)
+        if ((command === 'config' && (rest[0] === 'get' || rest[0] === 'list'))
+          || (command === 'store' && rest[0] === 'path')) {
+          readOnly = true
+          rest = rest.slice(1)
+        }
+        for (let index = 0; readOnly && index < rest.length; index++) {
+          const argument = rest[index]
+          if (argument === undefined) break
+          if (argument === '--depth') readOnly = /^(?:\d+|Infinity)$/.test(rest[++index] ?? '')
+          else if (argument.startsWith('--depth=')) readOnly = /^(?:\d+|Infinity)$/.test(argument.slice('--depth='.length))
+          else if (argument === '--filter') {
+            const filter = rest[++index]
+            readOnly = filter !== undefined && !filter.startsWith('-')
+          }
+          else if (argument.startsWith('--filter=')) readOnly = argument.length > '--filter='.length
+          else if (argument.startsWith('-') && !flags.has(argument)) readOnly = false
+        }
+        if (!readOnly) throw new Error('This profile contains isolated plugins; pnpm commands that may modify the profile are blocked. Manage plugins in the application instead.')
+      }
+    }
     if (!existsSync(join(dir, 'package.json'))) {
       const template = PROFILE_TEMPLATES[context.profile]
       initProfile(dir, template?.bundles ?? DEFAULT_PROFILE_BUNDLES)
       options.onOutput?.(`dsh: initialized profile ${context.profile} at ${dir}\n`, 'stderr')
     }
-    return runProfilePnpm(context, args, options)
+    // 只读查询不能触发 bundle 选择修正。
+    return runProfilePnpm(context, args, isolated ? { ...options, activateNewBundles: false } : options)
   }, options.lockWaitMs === undefined ? undefined : { waitMs: options.lockWaitMs })
 }
 

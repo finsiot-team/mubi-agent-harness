@@ -1,6 +1,6 @@
 /** In-memory profile package routing for Node's default ESM and CommonJS loaders. */
 
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { createRequire, isBuiltin } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -456,6 +456,21 @@ class MovedDirectories {
   }
 }
 
+/**
+ * 记录 Profile 入口的真实目标；隔离安装的目标也可能位于 Profile 目录内部。
+ * @param resolution 已发布或待发布的包解析表。
+ * @returns 按包名索引的真实目录。
+ */
+export function packageTargets(resolution: RuntimeResolution): Map<string, string> {
+  const targets = new Map(resolution.linkedRoots.map(root => [root.name, root.realPath]))
+  if (resolution.profileDir === undefined) return targets
+  for (const name of resolution.localPackageNames) {
+    const entry = join(resolution.profileDir, 'node_modules', name)
+    if (existsSync(entry)) targets.set(name, canonicalPath(entry))
+  }
+  return targets
+}
+
 /** One mutable pointer to the immutable runtime resolution. */
 class ResolutionRouter {
   private current: CompiledResolution
@@ -464,7 +479,7 @@ class ResolutionRouter {
 
   constructor(resolution: RuntimeResolution, private readonly nodeModulePaths: (directory: string) => string[]) {
     this.current = compileResolution(resolution)
-    this.linkedTargets = new Map(resolution.linkedRoots.map(root => [root.name, root.realPath]))
+    this.linkedTargets = packageTargets(resolution)
   }
 
   replace(successor: RuntimeResolution): void {
@@ -501,22 +516,22 @@ class ResolutionRouter {
     // A link name pointing elsewhere, or installed again as a directory, moves its package. Names whose link and mapping
     // are gone stay recorded, so the package that returns under the name is compared with its last target.
     const targets = new Map(this.linkedTargets)
+    const successorTargets = packageTargets(successor)
     for (const [name, previous] of this.linkedTargets) {
-      const root = successor.linkedRoots.find(candidate => candidate.name === name)
       const entry = entries.get(name)
-      const target = root?.realPath ?? (entry?.scope === 'profile' ? canonicalPath(entry.packageDir) : undefined)
+      const target = successorTargets.get(name) ?? (entry?.scope === 'profile' ? canonicalPath(entry.packageDir) : undefined)
       if (target === undefined || sameResolution(previous, target)) continue
       moves.push([previous, target])
       targets.set(name, target)
     }
     if (rejected.length > 0) throw new ResolutionRestartRequired(rejected.join('; '))
     const next = compileResolution(successor)
-    for (const { name, realPath } of successor.linkedRoots) targets.set(name, realPath)
+    for (const [name, target] of successorTargets) targets.set(name, target)
     this.linkedTargets = targets
     for (const [from, to] of moves) this.moved.record(from, to)
     const current: string[] = []
     for (const entry of next.entries.values()) current.push(entry.realDir)
-    for (const root of successor.linkedRoots) current.push(root.realPath)
+    for (const target of successorTargets.values()) current.push(target)
     this.moved.forget(current)
     this.current = next
   }
@@ -597,7 +612,8 @@ class ResolutionRouter {
     if (candidates.length > 0) {
       if (cjs !== undefined) {
         try {
-          const resolved = cjs.resolveNative(localSearchPaths)
+          // Node 可能仍返回旧链接的真实路径，须先定位到当前目标再判断包归属。
+          const resolved = this.relocate(cjs.resolveNative(localSearchPaths), parent)
           const selected = candidates.find(candidate => (
             localCandidateOwnsResolution(candidate, resolved, request, name)
           ))
@@ -648,7 +664,7 @@ class ResolutionRouter {
         const route: ResolutionRoute = { kind: 'interception', entry: target, after: join(dirname(directory), 'package.json') }
         if (cjs === undefined) return { route }
         try {
-          const resolved = cjs.resolveEntry(target, route.after)
+          const resolved = this.relocate(cjs.resolveEntry(target, route.after), parent)
           if (localCandidateOwnsResolution(target.packageDir, resolved, request, name)) {
             return { route, packageDir: target.packageDir, cjs: resolved }
           }
@@ -662,7 +678,7 @@ class ResolutionRouter {
       if (candidate === undefined) continue
       if (cjs === undefined) return { route: { kind: 'native', packageDir: candidate }, packageDir: candidate }
       try {
-        const resolved = cjs.resolveNative([searchPath])
+        const resolved = this.relocate(cjs.resolveNative([searchPath]), parent)
         if (localCandidateOwnsResolution(candidate, resolved, request, name)) {
           return { route: { kind: 'native', packageDir: candidate }, packageDir: candidate, cjs: resolved }
         }
@@ -675,11 +691,31 @@ class ResolutionRouter {
   }
 
   private routeLocalPackage(
-    request: string, parentRoutes: ParentRoutes, resolution: CompiledResolution,
+    request: string, parentRoutes: ParentRoutes, resolution: CompiledResolution, flavor: 'esm' | 'cjs',
   ): ResolutionRouteState | undefined {
     const name = barePackageName(request)
     const { layer } = parentRoutes
     if (name === undefined || layer.kind !== 'profile' || !layer.active || !resolution.localPackageNames.has(name)) return undefined
+    // 隔离安装为每一代创建独立的 node_modules 入口；从该入口解析可读取新版本的 exports 和 main。
+    const profileDir = resolution.profileDir
+    if (profileDir !== undefined) {
+      const entry = join(profileDir, 'node_modules', name)
+      const candidate = (createRequire(parentRoutes.parent).resolve.paths(name) as string[])
+        .map(path => localPackageCandidate(path, name, 'esm')).find(path => path !== undefined)
+      if (candidate !== undefined && sameResolution(dirname(candidate), dirname(entry))
+        && lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        const target = resolve(dirname(entry), readlinkSync(entry))
+        const suffix = sep + 'node_modules' + sep + name.split('/').join(sep)
+        if (target.endsWith(suffix)) {
+          const declarer = join(target.slice(0, -suffix.length), 'package.json')
+          const mapped: RuntimeResolutionEntry = { name, packageDir: target, declarer, version: undefined, scope: 'profile' }
+          const state: ResolutionRouteState = { route: { kind: 'interception', entry: mapped, after: declarer }, packageDir: entry }
+          parentRoutes.requests.set(request, state)
+          return state
+        }
+      }
+    }
+    if (flavor === 'cjs') return undefined
     const state = { route: { kind: 'native' as const } }
     parentRoutes.requests.set(request, state)
     return state
@@ -691,7 +727,7 @@ class ResolutionRouter {
     if (parentRoutes === false) return undefined
     const cached = parentRoutes.requests.get(request)
     if (cached !== undefined) return cached
-    const local = this.routeLocalPackage(request, parentRoutes, resolution)
+    const local = this.routeLocalPackage(request, parentRoutes, resolution, 'esm')
     if (local !== undefined) return local
     return this.routeScoped(request, parentRoutes, resolution, 'esm')
   }
@@ -709,6 +745,10 @@ class ResolutionRouter {
       resolution.cjsRoutes.set(parent, parentRoutes)
       if (parentRoutes === false) return undefined
     }
+    if (cjs.cacheable) {
+      const local = this.routeLocalPackage(request, parentRoutes, resolution, 'cjs')
+      if (local !== undefined) return local
+    }
     return this.routeScoped(request, parentRoutes, resolution, 'cjs', cjs)
   }
 
@@ -716,8 +756,8 @@ class ResolutionRouter {
     const name = barePackageName(specifier)
     if (name === undefined) return undefined
     const state = this.routeUrl(name, parentURL)
-    if (state?.route.kind === 'interception') return state.route.entry.packageDir
     if (state?.packageDir !== undefined) return state.packageDir
+    if (state?.route.kind === 'interception') return state.route.entry.packageDir
     let parent: string
     try {
       parent = state?.route.kind === 'native-after-interception' ? state.route.parent : fileURLToPath(parentURL)

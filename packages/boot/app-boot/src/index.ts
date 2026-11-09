@@ -474,7 +474,8 @@ function publish(ctx: Context, next: RuntimeResolution): void {
   const table = ({ localPackageNames, entries, linkedRoots }: RuntimeResolution): string =>
     JSON.stringify([localPackageNames, entries, linkedRoots])
   const packages = ctx.pluginPackages
-  if (table(packages.resolution as RuntimeResolution) !== table(next)) packages.replace(next)
+  // 事务回滚可能只切换链接目标，清单和映射表的文本都不变。
+  if (table(packages.resolution as RuntimeResolution) !== table(next) || packages.targetsChanged(next)) packages.replace(next)
 }
 
 /** Whether an enabled entry below a running parent has no fiber or keeps the disposed fiber of a failed import. */

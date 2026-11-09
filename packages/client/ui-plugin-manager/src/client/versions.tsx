@@ -397,7 +397,7 @@ export function UpdateDialog({ update, title, t, onRun, onClose, onToggleOutput 
       footer={update.phase === 'confirm' ? (
         <>
           <Button variant="outline" onClick={onClose}>{t('cancel')}</Button>
-          <Button variant="primary" onClick={onRun}>{t('update')}</Button>
+          <Button variant="primary" onClick={onRun}>{t(update.source === undefined ? 'update' : 'switchSourceUpdate')}</Button>
         </>
       ) : running
         ? <Button variant="outline" disabled>{t('updateRunning')}</Button>
@@ -412,10 +412,11 @@ export function UpdateDialog({ update, title, t, onRun, onClose, onToggleOutput 
               <span className={css.versionNumber}>{update.to}</span>
             </div>
             <dl className={css.versionFact}>
+              {update.source === undefined ? null : <><dt>{t('switchCurrentSource')}</dt><dd><code>{update.source}</code></dd></>}
               <dt>{t('updateSource')}</dt>
-              <dd>{registryName(update.registry, t)}</dd>
+              <dd>{update.source === undefined ? registryName(update.registry, t) : update.registry}</dd>
             </dl>
-            <p className={css.updateText}>{t('updateDescription', { from: update.from, to: update.to })}</p>
+            <p className={css.updateText}>{t(update.source === undefined ? 'updateDescription' : 'switchSourceConfirm', { from: update.from, to: update.to })}</p>
           </>
         ) : (
           <>

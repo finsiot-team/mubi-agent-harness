@@ -1,5 +1,5 @@
 /** Profile package management and explicit, exact-version compatibility approvals. */
-import { runPluginCommand, runProfilePnpm, setProfileVersionExemption, type PackageOperationOptions } from '@deepseek-ai/dsh-plugin-manager/operations'
+import { runPluginCommand, setProfileVersionExemption, type PackageOperationOptions } from '@deepseek-ai/dsh-plugin-manager/operations'
 import { INSTALL_ANCHOR } from './profile-boot.ts'
 import { initProfile, readProfileCompatibility, resolveProfileDir, type ProfileContext } from '@deepseek-ai/dsh-app-boot'
 import { PROFILE_TEMPLATES, DEFAULT_PROFILE_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
@@ -78,9 +78,6 @@ export async function runPlugin(profile: string, args: readonly string[], packag
   const versionResult = await versionCommand(profile, args)
   if (versionResult !== undefined) return versionResult
   const dir = resolveProfileDir(profile)
-  if (existsSync(join(dir, 'package.json'))) {
-    for (const warning of readProfileCompatibility(dir).warnings) process.stderr.write(`dsh: warning: ${warning}\n`)
-  }
   const context = { profile, dir, installAnchor: INSTALL_ANCHOR, cwd: process.cwd() }
   const options: PackageOperationOptions = {
     ...packageManager,
@@ -90,12 +87,16 @@ export async function runPlugin(profile: string, args: readonly string[], packag
     lookupTimeoutMs: 120000,
     onOutput: (text, stream) => { process[stream].write(text) },
   }
-  const result = profile === 'desktop'
-    ? await withFileLock(join(dir, 'package.json'), async () => {
-      requireDesktopProfile(dir)
-      return runProfilePnpm(context, args, options)
-    }, { waitMs: 120000 })
-    : await runPluginCommand(context, args, options)
+  let result: Awaited<ReturnType<typeof runPluginCommand>>
+  try {
+    if (existsSync(join(dir, 'package.json'))) {
+      for (const warning of readProfileCompatibility(dir).warnings) process.stderr.write(`dsh: warning: ${warning}\n`)
+    }
+    result = await runPluginCommand(context, args, options)
+  } catch (error) {
+    process.stderr.write(`dsh: plugin command could not safely inspect or lock the profile: ${String(error)}\n`)
+    return 1
+  }
   if (result.exitCode === 127) process.stderr.write('dsh: pnpm was not found; install pnpm and make it available on PATH.\n')
   for (const { name, version, runtimeVersion } of result.incompatible ?? []) {
     process.stderr.write(`dsh: to accept the risk, run: dsh plugin --profile ${profile} allow-version ${name}@${version} --dsh-version ${runtimeVersion} --accept-risk\n`)

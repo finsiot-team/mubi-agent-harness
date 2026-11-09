@@ -1,0 +1,8 @@
+/data/
+/logs/
+/backups/
+/.env
+/mcp/
+/.service/
+/releases/
+/.package-cache/

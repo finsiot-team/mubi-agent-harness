@@ -8,6 +8,7 @@ import type { PluginLocalizedMeta } from '@deepseek-ai/dsh-package-manifest'
 import {
   barePackageName,
   installRuntimeInterception,
+  packageTargets,
   registerWorkerResolution,
   type RuntimeInterception,
 } from './resolver.ts'
@@ -62,11 +63,13 @@ export class PluginPackages extends Service {
   private readonly interception: RuntimeInterception | undefined
   private disposeWorkerResolution: (() => void) | undefined
   private current: RuntimeResolution | undefined
+  private targets = new Map<string, string>()
 
   constructor(ctx: Context, config: PluginPackagesConfig = {}) {
     super(ctx, 'pluginPackages')
     if (config.resolution === undefined) return
     this.current = config.resolution
+    this.targets = packageTargets(config.resolution)
     const interception = installRuntimeInterception(config.resolution)
     this.disposeWorkerResolution = registerWorkerResolution(config.resolution)
     this.interception = interception
@@ -82,6 +85,16 @@ export class PluginPackages extends Service {
   }
 
   /**
+   * 判断新一代本地入口是否指向不同真实目录，包含清单文字不变的回滚。
+   * @param successor 待发布的解析表。
+   * @returns 任一入口的真实目标发生变化时返回 true。
+   */
+  targetsChanged(successor: RuntimeResolution): boolean {
+    const next = packageTargets(successor)
+    return next.size !== this.targets.size || [...next].some(([name, target]) => this.targets.get(name) !== target)
+  }
+
+  /**
    * Publish a complete successor generation for this process and subsequently created Workers.
    * Profile mappings and local package names may be removed after their plugins stop; linked roots may also be removed.
    * Retained profile mappings may change their declarer and version, but not their normalized directory or scope;
@@ -92,6 +105,7 @@ export class PluginPackages extends Service {
     if (this.interception === undefined) throw new Error('plugin-packages: runtime resolution is not installed')
     this.interception.replace(successor)
     this.current = successor
+    this.targets = packageTargets(successor)
     this.packages = new Map()
     this.disposeWorkerResolution?.()
     this.disposeWorkerResolution = registerWorkerResolution(successor)

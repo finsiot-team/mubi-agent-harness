@@ -23,17 +23,36 @@ export const REGISTRY_URL = /^https?:\/\/\S+$/
  * Parse a registry URL into the form pnpm compares registries in: lower-case host, trailing slash.
  * @param url - the registry as configured or requested.
  * @returns the normalized URL.
- * @throws {Error} for anything but an http(s) URL.
+ * @throws {Error} for an invalid URL or one carrying credentials, a query, or a fragment.
  */
 export function normalizeRegistry(url: string): string {
   let parsed: URL | undefined
   try { parsed = new URL(url) }
   catch { /* named below: only an http(s) URL is a registry */ }
   if (parsed === undefined || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
-    throw new Error(`a registry must be an http(s) URL: ${url}`)
+    throw new Error('a registry must be an http(s) URL')
+  }
+  // 凭据由 pnpm 的受保护认证配置提供，不能写进插件来源记录或安装日志。
+  if (parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
+    throw new Error('a registry URL must not contain credentials, a query, or a fragment')
   }
   if (!parsed.pathname.endsWith('/')) parsed.pathname += '/'
   return parsed.href
+}
+
+/**
+ * 从 Mubi Server 的归档 URL 恢复其配套 npm registry；只识别该服务明确约定的路径。
+ * @param tarball 已安装包的归档 URL。
+ * @returns 配套 registry 地址；URL 不满足服务约定时返回 undefined。
+ */
+export function mubiPluginRegistryFromTarball(tarball: string): string | undefined {
+  let parsed: URL
+  try { parsed = new URL(tarball) }
+  catch { return undefined }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username !== '' || parsed.password !== ''
+    || parsed.search !== '' || parsed.hash !== ''
+    || !/^\/api\/agent-plugin-source\/packages\/[1-9]\d*\/package\.tgz$/.test(parsed.pathname)) return undefined
+  return `${parsed.origin}/api/agent-plugin-source/registry/`
 }
 
 /**

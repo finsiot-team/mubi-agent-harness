@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { parseInstallSpec } from '../src/install-spec.ts'
-import { attributeFailure, normalizeRegistry, OFFICIAL_NPM_REGISTRY, registryPlan, REGISTRY_URL } from '../src/registry.ts'
+import { attributeFailure, mubiPluginRegistryFromTarball, normalizeRegistry, OFFICIAL_NPM_REGISTRY, registryPlan, REGISTRY_URL } from '../src/registry.ts'
 
 const MIRROR = 'https://registry.npmmirror.com/'
 const CORP = 'https://npm.corp.example/'
@@ -20,6 +20,31 @@ describe('normalizeRegistry', () => {
       expect(REGISTRY_URL.test(url), url).toBe(false)
     }
     expect(REGISTRY_URL.test(MIRROR)).toBe(true)
+  })
+
+  it('rejects registry credentials and URL parameters without exposing their values', () => {
+    for (const url of ['https://user:secret@example.test/', 'https://example.test/?token=secret', 'https://example.test/#secret']) {
+      expect(() => normalizeRegistry(url)).toThrow(/must not contain credentials/)
+      try { normalizeRegistry(url) } catch (error) { expect(String(error)).not.toContain('secret') }
+    }
+  })
+})
+
+describe('mubiPluginRegistryFromTarball', () => {
+  it('recovers the npm registry paired with an exact Mubi package archive URL', () => {
+    expect(mubiPluginRegistryFromTarball('http://172.16.0.60:19480/api/agent-plugin-source/packages/43/package.tgz'))
+      .toBe('http://172.16.0.60:19480/api/agent-plugin-source/registry/')
+  })
+
+  it('does not infer a source from a URL outside the archive contract', () => {
+    for (const url of [
+      'https://user:secret@example.com/api/agent-plugin-source/packages/43/package.tgz',
+      'https://example.com/api/agent-plugin-source/packages/43/package.tgz?download=1',
+      'https://example.com/api/agent-plugin-source/packages/43/package.tgz#archive',
+      'https://example.com/api/agent-plugin-source/packages/0/package.tgz',
+      'https://example.com/other/packages/43/package.tgz',
+      'relative/package.tgz',
+    ]) expect(mubiPluginRegistryFromTarball(url), url).toBeUndefined()
   })
 })
 

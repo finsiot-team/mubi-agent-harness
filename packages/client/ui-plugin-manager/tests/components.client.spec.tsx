@@ -271,6 +271,38 @@ describe('PluginManagerPage', () => {
     expect(screen.getByRole('tabpanel', { name: 'Discover' })).toBeTruthy()
   })
 
+  it('offers a selected market source switch only for the matching local file installation', () => {
+    const target = { version: '1.2.0', registry: 'https://r.example/' }
+    const { actions, set } = renderTab({ packages: [pkg({ source: 'file:/tmp/plugin.tgz' })] }, {}, {
+      'plugins.tab:discover': (_view, owner) => <button type="button" onClick={() => {
+        (owner as PluginTabProps).openPackage('dsh-better-sidebar', target)
+      }}>Market candidate</button>,
+    }, {}, [{ id: 'discover', label: 'Discover' }])
+    fireEvent.click(screen.getByRole('button', { name: 'View dsh-better-sidebar' }))
+    expect(screen.queryByRole('button', { name: en.switchSourceUpdate })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: en.backToList }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Discover' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Market candidate' }))
+    expect(screen.getByText(/file:\/tmp\/plugin.tgz.*https:\/\/r.example\/.*1.2.0/)).toBeTruthy()
+    expect(actions.openUpdate).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: en.switchSourceUpdate }))
+    expect(actions.openUpdate).toHaveBeenCalledWith('dsh-better-sidebar', '1.2.0', 'https://r.example/')
+    set({ packages: [pkg({ source: 'dsh-better-sidebar@1.2.0', version: '1.2.0' })] })
+    expect(screen.queryByRole('button', { name: en.switchSourceUpdate })).toBeNull()
+  })
+
+  it('shows both sources and the exact version in the switch confirmation', () => {
+    const update: UpdateState = { packageName: 'dsh-better-sidebar', from: '0.16.0', to: '1.2.0',
+      registry: 'https://r.example/', source: 'file:/tmp/plugin.tgz', phase: 'confirm', steps: [], result: null, outputOpen: false }
+    const { actions } = renderTab({ packages: [pkg()], update })
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByText('file:/tmp/plugin.tgz')).toBeTruthy()
+    expect(dialog.getByText('https://r.example/')).toBeTruthy()
+    expect(dialog.getByText('1.2.0')).toBeTruthy()
+    fireEvent.click(dialog.getByRole('button', { name: en.switchSourceUpdate }))
+    expect(actions.runUpdate).toHaveBeenCalledOnce()
+  })
+
   it('marks the bundle an install enabled without leaving a contributed tab', () => {
     const { navigation, set } = renderTab({ packages: [pkg()] }, {}, {}, {}, [{ id: 'discover', label: 'Discover' }])
     fireEvent.click(screen.getByRole('tab', { name: 'Discover' }))

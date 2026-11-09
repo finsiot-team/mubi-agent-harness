@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.1-rc.3/profile-boot-lock/guide.md
+/:
+  en: 89bcd30901a13a3f
+  zh: 934eed0fab09a79b
+/profile-boot-api-uses-locked-reads:
+  en: b344e02beffa0a9d
+  zh: f1db2b15ddb506ae
+/profile-boot-api-uses-locked-reads/change:
+  en: ba6e3b3aa82d49ae
+  zh: 03f4bfa8fedfe592
+/profile-boot-api-uses-locked-reads/migration:
+  en: a351842b052a0170
+  zh: 8244af310f5c4788

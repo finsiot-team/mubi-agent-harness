@@ -33,6 +33,9 @@
       "path": "../../packages/util/atomic-write"
     },
     {
+      "path": "../../packages/boot/plugin-manager"
+    },
+    {
       "path": "../../packages/client/product-analytics/tsconfig.host.json"
     },
     {
