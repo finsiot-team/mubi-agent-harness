@@ -6,6 +6,7 @@ import type {
   AssistantBlock,
   AssistantMessageNode,
   ConversationLocation,
+  EffectiveSystemSection,
   RequestInspectionSnapshot,
   RequestPromptChange,
   RequestView,
@@ -97,6 +98,7 @@ type OrderedLayoutEntry =
     seq: number
     request?: AssistantRequestView
     systemPrompt?: string
+    systemSections?: readonly EffectiveSystemSection[]
     change: RequestPromptChange
   }
   | {
@@ -261,7 +263,11 @@ export function deriveTrajectoryLayout(
   const entries: OrderedLayoutEntry[] = [
     ...(input.systemPrompts ?? []).map(prompt => ({
       kind: 'system' as const, seq: prompt.seq, systemPrompt: prompt.text,
-      change: { seq: prompt.seq, time: prompt.time, kind: prompt.update ? 'system' as const : 'initial' as const },
+      ...(prompt.sections === undefined ? {} : { systemSections: prompt.sections }),
+      change: {
+        seq: prompt.seq, time: prompt.time, kind: prompt.update ? 'system' as const : 'initial' as const,
+        ...(prompt.message === undefined ? {} : { message: prompt.message }),
+      },
     })),
     ...nodes.map((node, nodeIndex) => ({
       kind: 'node' as const,
@@ -334,9 +340,10 @@ export function deriveTrajectoryLayout(
           sourceSeq: change.seq,
           ...(request?.prompt === undefined ? {} : { promptDetail: request.prompt }),
           ...(entry.systemPrompt === undefined ? {} : { systemPromptDetail: entry.systemPrompt }),
-          ...(change.previous === undefined
-            ? {}
-            : { previousPromptDetail: change.previous }),
+          ...(entry.systemSections === undefined ? {} : { systemSectionsDetail: entry.systemSections }),
+          ...(change.previous === undefined ? {} : { previousPromptDetail: change.previous }),
+          ...(change.rebuilt === true ? { promptRebuilt: true } : {}),
+          ...(change.message === undefined ? {} : { promptMessageDetail: change.message }),
           timeSeconds: 0,
           startedAt: finiteTime(change.time),
         },
@@ -465,6 +472,7 @@ export function deriveTrajectoryLayout(
               : resultAsText(resultPreview)),
             ...(node.call !== null ? { inputDetail: node.call.argsRaw } : {}),
             outputDetail: detailResult(node, t),
+            resultSeq: node.seq,
             outputBlocks: node.content.map(block => sourceBlock(block)),
             ...resultPreview,
             callId: node.callId,
@@ -785,6 +793,7 @@ function expandAssistant(
         ...(result !== undefined
           ? {
             outputDetail: detailResult(result, t),
+            resultSeq: result.seq,
             outputBlocks: result.content.map(block => sourceBlock(block)),
             ...resultPreview,
             isError: result.isError,
@@ -1032,6 +1041,7 @@ function expandSubCalls(
         ...(settled
           ? {
             outputDetail: detailResult(sub, t),
+            resultSeq: sub.seq,
             outputBlocks: sub.content.map(block => sourceBlock(block)),
             ...resultPreview,
             isError: sub.isError,
@@ -1069,13 +1079,13 @@ function summarizeResult(
   node: ToolResultNode,
   t: TrajectoryTranslate,
 ): Pick<TrajectoryCellProps, 'result' | 'resultPreviewMarkdown'> {
-  if (node.isError) {
-    return { result: node.error?.code ?? 'error' }
-  }
   for (const block of node.content) {
     if (block.type === 'text' && typeof block.text === 'string' && block.text !== '') {
       return { result: '', resultPreviewMarkdown: block.text }
     }
+  }
+  if (node.isError) {
+    return { result: node.error?.code ?? 'error' }
   }
   const images = imageBlockCount(node.content)
   if (images > 0) return { result: t('layout.imageCount', { count: images }) }
@@ -1094,16 +1104,17 @@ function resultAsText(
 }
 
 function detailResult(node: ToolResultNode, t: TrajectoryTranslate): string {
+  const text = node.content
+    .filter(block => block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.type === 'text' ? block.text : '')
+    .join('\n')
+  if (text !== '' && (!node.isError || node.content.some(block =>
+    block.type === 'text' && typeof block.text === 'string' && block.text !== ''))) return text
   if (node.isError) {
     return node.error === undefined
       ? 'error'
       : `${node.error.name}: ${node.error.code}`
   }
-  const text = node.content
-    .filter(block => block.type === 'text' && typeof block.text === 'string')
-    .map(block => block.type === 'text' ? block.text : '')
-    .join('\n')
-  if (text !== '') return text
   const images = imageBlockCount(node.content)
   if (images > 0) return t('layout.imageCount', { count: images })
   if (

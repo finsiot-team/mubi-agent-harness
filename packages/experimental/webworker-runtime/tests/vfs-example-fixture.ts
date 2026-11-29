@@ -3,7 +3,7 @@
 import { fileURLToPath } from 'node:url'
 import {
   SESSION_FORMAT_VERSION,
-  SessionId,
+  type SessionId,
   SessionLogOffset,
   SessionSeq,
   type SessionEvent,
@@ -17,17 +17,18 @@ import {
 import { projectionCacheDomainSpec } from '@deepseek-ai/dsh-session-projection-cache'
 import { scheduleDomain } from '@deepseek-ai/dsh-schedule'
 import { snapshotSubagentDescriptor, SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
-import { SUBAGENT_CATALOG_VERSION } from '@deepseek-ai/dsh-subagent/src/catalog.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 /** Root copied by the preview image's repository adapter. */
 export const VFS_EXAMPLE_ROOT = fileURLToPath(new URL('./fixtures/vfs-example', import.meta.url))
 
 /** Durable ids used by browser assertions and subagent parent links. */
 export const VFS_EXAMPLE_SESSION_IDS = {
-  main: SessionId('preview-showcase'),
-  oneShot: SessionId('preview-architecture-review'),
-  continuable: SessionId('preview-follow-up-builder'),
-  spacing: SessionId('preview-turn-spacing'),
+  main: brandString<SessionId>('preview-showcase'),
+  oneShot: brandString<SessionId>('preview-architecture-review'),
+  continuable: brandString<SessionId>('preview-follow-up-builder'),
+  spacing: brandString<SessionId>('preview-turn-spacing'),
+  tables: brandString<SessionId>('preview-wide-tables'),
 } as const
 
 /** Stable title rendered in the root Session list. */
@@ -35,6 +36,9 @@ export const VFS_EXAMPLE_TITLE = 'WebWorker Preview Showcase'
 
 /** Title of the multi-Turn spacing sample in the root Session list. */
 export const VFS_EXAMPLE_SPACING_TITLE = 'Turn spacing sample'
+
+/** Title of the Markdown table sample in the root Session list. */
+export const VFS_EXAMPLE_TABLES_TITLE = 'Wide table sample'
 
 /** Oldest prompt, intentionally outside the first 50-message history page. */
 export const VFS_EXAMPLE_OLDEST_MESSAGE = 'History checkpoint 01: verify deterministic preview state.'
@@ -386,7 +390,8 @@ function mainLog(): {
     { childId: VFS_EXAMPLE_SESSION_IDS.oneShot, childCreatedAt: CREATED_AT + 100_000, mode: 'one-shot', label: 'Review preview architecture' },
     { childId: VFS_EXAMPLE_SESSION_IDS.continuable, childCreatedAt: CREATED_AT + 200_000, mode: 'continuable', label: 'Continue preview verification' },
   ] as const) {
-    log.add({ type: 'subagent/catalog', data: { version: SUBAGENT_CATALOG_VERSION, ...child } })
+    // Version 0 keeps both preview children unnamed, as releases before agent names recorded them.
+    log.add({ type: 'subagent/catalog', data: { version: 0, ...child } })
   }
   log.add({ type: 'step/end', data: { turn, step: 1 } })
   log.add({ type: 'step/start', data: { turn, step: 2 } })
@@ -442,8 +447,8 @@ function continuableLog(): SessionEvent[] {
   return log.events
 }
 
-/** One step of the multi-Turn spacing sample: reasoning, tool calls, or a closing body. */
-interface SpacingStep {
+/** One step of a sample Turn: reasoning, tool calls, or a closing body. */
+interface SampleStep {
   /** Assistant message id. */
   readonly id: string
   /** Reasoning text shown in the step's Think row. */
@@ -454,18 +459,19 @@ interface SpacingStep {
   readonly body?: string
 }
 
-function addSpacingTurn(
+function addSampleTurn(
   log: EventLog,
+  title: string,
   turn: number,
   prompt: { readonly id: string; readonly text: string },
-  steps: readonly SpacingStep[],
+  steps: readonly SampleStep[],
 ): void {
   log.add({ type: 'turn/start', data: { turn } })
   log.add(userMessage(prompt.id, prompt.text))
   if (turn === 1) {
     log.add({
       type: 'session/title',
-      data: { title: VFS_EXAMPLE_SPACING_TITLE, messageSeqs: [], source: { kind: 'user' } },
+      data: { title, messageSeqs: [], source: { kind: 'user' } },
     })
   }
   for (const [index, step] of steps.entries()) {
@@ -511,7 +517,7 @@ function addSpacingTurn(
  */
 function spacingLog(): SessionEvent[] {
   const log = new EventLog(CREATED_AT + 300_000)
-  addSpacingTurn(log, 1, {
+  addSampleTurn(log, VFS_EXAMPLE_SPACING_TITLE, 1, {
     id: 'preview-spacing-user-1',
     text: 'Show how multiple Turns and their process steps sit on the tightened spacing.',
   }, [
@@ -540,7 +546,7 @@ function spacingLog(): SessionEvent[] {
       body: '## Turn 1 — setup\n\nThis Turn has three steps: two process steps and one closing body. Inside an expanded group the process rows use the tightened gap, while this body keeps the reply clearance from the rows above.\n\nExpand the Turn control above to compare the tightened process rhythm with the reply rhythm.',
     },
   ])
-  addSpacingTurn(log, 2, {
+  addSampleTurn(log, VFS_EXAMPLE_SPACING_TITLE, 2, {
     id: 'preview-spacing-user-2',
     text: 'Continue the sample with a second body and a shorter process.',
   }, [
@@ -558,7 +564,7 @@ function spacingLog(): SessionEvent[] {
       body: '## Turn 2 — follow-up\n\nA shorter Turn still separates its process group from this body by the reply clearance, so consecutive Turns stay readable.\n\nThe gap between the previous Turn and this user message is the ordinary flow gap.',
     },
   ])
-  addSpacingTurn(log, 3, {
+  addSampleTurn(log, VFS_EXAMPLE_SPACING_TITLE, 3, {
     id: 'preview-spacing-user-3',
     text: 'Finish the sample with one more multi-step Turn.',
   }, [
@@ -582,6 +588,42 @@ function spacingLog(): SessionEvent[] {
       body: '## Turn 3 — closing\n\nThe last Turn has a two-step shape: one process step and one closing body.\n\nSpacing sample complete: compare these process rows with the reply clearance around each Turn body.',
     },
   ])
+  return log.events
+}
+
+/** Assistant body with wide Markdown tables at the column start and inside a list, beside a narrow table. */
+export const VFS_EXAMPLE_TABLES_BODY = `## Wide table sample
+
+A table with four or more columns can extend past the message column. Hover a wide table to show its horizontal scrollbar, then drag it to the right.
+
+| Region | Owner | Service | Status | Latest change | Verification | Follow-up |
+| --- | --- | --- | --- | --- | --- | --- |
+| North | Platform team | Session storage | Ready | Retains completed Turns across restarts | Restart and reload checks | None |
+| East | Client team | Chat rendering | Review | Shows long tables without clipping the first column | Browser checks at three window widths | Confirm the narrow layout |
+| West | Tools team | Command execution | Ready | Reports the exit code beside each command | Command result fixtures | None |
+
+1. A wide table inside a list item keeps the list indentation:
+
+   | Step | Command | Expected result | Notes |
+   | --- | --- | --- | --- |
+   | Prepare | \`printf 'prepare\\n'\` | Prints the preparation marker for this sample step | Runs before the check step |
+   | Check | \`printf 'check\\n'\` | Prints the check marker for this sample step | Runs after the preparation step |
+
+A table with fewer than four columns stays inside the message column:
+
+| Width | Behavior |
+| --- | --- |
+| Narrow | Stays inside the message column |
+| Wide | Scrolls horizontally from the message column |
+`
+
+/** One Turn whose closing body shows wide and narrow Markdown tables. */
+function tablesLog(): SessionEvent[] {
+  const log = new EventLog(CREATED_AT + 400_000)
+  addSampleTurn(log, VFS_EXAMPLE_TABLES_TITLE, 1, {
+    id: 'preview-tables-user',
+    text: 'Show wide Markdown tables beside a narrow one.',
+  }, [{ id: 'preview-tables-body', body: VFS_EXAMPLE_TABLES_BODY }])
   return log.events
 }
 
@@ -624,8 +666,8 @@ function renderLog(
  * Host Schedule task rows the preview's `DSH_HOME` carries, keyed by durable
  * task id.
  *
- * The schedule domain opens this whole-unit document at Host startup and
- * rejects the complete unit on any malformed row, so the fixture spec decodes
+ * The schedule domain opens these per-record documents at Host startup and
+ * rejects the complete domain on any malformed row, so the fixture spec decodes
  * every stored task through the production schema. Targets sit in 2099:
  * the Session row mark, the header clock entry, and the tasks page render them
  * as scheduled, while the timer clamp (`MAX_TIMER_DELAY_MS`) keeps a preview
@@ -640,36 +682,60 @@ function scheduleTasks(): Readonly<Record<string, unknown>> {
     scheduledAt: '2098-12-31T01:00:00.000Z',
     deliveredAt: '2098-12-31T01:00:01.000Z',
     messageId: 'preview-daily-digest-receipt',
+    targetSessionId: sessionId,
+  }
+  const common = {
+    target: { kind: 'session', sessionId },
+    involvedSessionIds: [sessionId],
+    status: 'active',
+    createdAt: new Date(CREATED_AT).toISOString(),
+    updatedAt: new Date(CREATED_AT).toISOString(),
   }
   return {
     [VFS_EXAMPLE_SCHEDULE_IDS.daily]: {
-      sessionId,
+      ...common,
       record: {
+        kind: 'rrule',
         id: VFS_EXAMPLE_SCHEDULE_IDS.daily,
-        kind: 'daily',
         title: 'Daily preview digest',
         prompt: dailyPrompt,
-        time: '09:00:00.000',
-        timeZone: 'Asia/Shanghai',
+        rrule: 'DTSTART;TZID=Asia/Shanghai:20990101T090000\nRRULE:FREQ=DAILY',
         scheduledAt: '2099-01-01T01:00:00.000Z',
       },
-      status: 'active',
       deliveryHistory: {
         earlierRecordsUnavailable: false,
+        earlierRecordsPruned: false,
         records: [{ ...dailyReceipt, prompt: dailyPrompt }],
       },
       lastDelivery: dailyReceipt,
     },
     [VFS_EXAMPLE_SCHEDULE_IDS.once]: {
-      sessionId,
+      ...common,
       record: {
+        kind: 'rrule',
         id: VFS_EXAMPLE_SCHEDULE_IDS.once,
-        kind: 'at',
         title: 'Preview release window',
         prompt: 'Remind the preview owner that the release window opens.',
+        rrule: 'DTSTART:20990102T000000Z\nRRULE:FREQ=DAILY;COUNT=1',
         scheduledAt: '2099-01-02T00:00:00.000Z',
       },
-      status: 'active',
+      deliveryHistory: { records: [], earlierRecordsUnavailable: false, earlierRecordsPruned: false },
+    },
+  }
+}
+
+/** Projection-cache entry for a root Session whose title row is current at its last event. */
+function cachedRoot(createdAt: number, events: readonly SessionEvent[], title: string): unknown {
+  return {
+    identity: {
+      formatVersion: SESSION_FORMAT_VERSION,
+      createdAt,
+      cwd: WORKSPACE,
+      isSeeded: false,
+      inheritedEventCount: 0,
+    },
+    rows: {
+      title: { ver: 1, seq: events.at(-1)?.seq ?? -1, val: title },
     },
   }
 }
@@ -678,38 +744,19 @@ function scheduleTasks(): Readonly<Record<string, unknown>> {
 export function buildVfsExampleFiles(): ReadonlyMap<string, string> {
   const main = mainLog()
   const spacing = spacingLog()
+  const tables = tablesLog()
   const project = projectKey(WORKSPACE)
   const sessionPath = (id: string): string =>
     `home/sessions/${project}/${id}/${generationLogFilename(SESSION_FORMAT_VERSION, 'none')}`
+  const scheduleFile = `home/storages/${scheduleDomain.name}.json`
   const projectionCache = `${JSON.stringify({
     unit: { name: 'session_projcache', version: projectionCacheDomainSpec.version },
     global: null,
     tables: {
       sessions: {
-        [VFS_EXAMPLE_SESSION_IDS.main]: {
-          identity: {
-            formatVersion: SESSION_FORMAT_VERSION,
-            createdAt: CREATED_AT,
-            cwd: WORKSPACE,
-            isSeeded: false,
-            inheritedEventCount: 0,
-          },
-          rows: {
-            title: { ver: 1, seq: main.events.at(-1)?.seq ?? -1, val: VFS_EXAMPLE_TITLE },
-          },
-        },
-        [VFS_EXAMPLE_SESSION_IDS.spacing]: {
-          identity: {
-            formatVersion: SESSION_FORMAT_VERSION,
-            createdAt: CREATED_AT + 300_000,
-            cwd: WORKSPACE,
-            isSeeded: false,
-            inheritedEventCount: 0,
-          },
-          rows: {
-            title: { ver: 1, seq: spacing.at(-1)?.seq ?? -1, val: VFS_EXAMPLE_SPACING_TITLE },
-          },
-        },
+        [VFS_EXAMPLE_SESSION_IDS.main]: cachedRoot(CREATED_AT, main.events, VFS_EXAMPLE_TITLE),
+        [VFS_EXAMPLE_SESSION_IDS.spacing]: cachedRoot(CREATED_AT + 300_000, spacing, VFS_EXAMPLE_SPACING_TITLE),
+        [VFS_EXAMPLE_SESSION_IDS.tables]: cachedRoot(CREATED_AT + 400_000, tables, VFS_EXAMPLE_TABLES_TITLE),
       },
     },
   }, null, 2)}\n`
@@ -727,6 +774,10 @@ export function buildVfsExampleFiles(): ReadonlyMap<string, string> {
       header(VFS_EXAMPLE_SESSION_IDS.spacing, CREATED_AT + 300_000),
       spacing,
     )],
+    [sessionPath(VFS_EXAMPLE_SESSION_IDS.tables), renderLog(
+      header(VFS_EXAMPLE_SESSION_IDS.tables, CREATED_AT + 400_000),
+      tables,
+    )],
     [sessionPath(VFS_EXAMPLE_SESSION_IDS.oneShot), renderLog(
       header(VFS_EXAMPLE_SESSION_IDS.oneShot, CREATED_AT + 100_000, {
         parentSession: VFS_EXAMPLE_SESSION_IDS.main,
@@ -742,10 +793,7 @@ export function buildVfsExampleFiles(): ReadonlyMap<string, string> {
       }),
       continuableLog(),
     )],
-    ['home/storages/schedule.json', `${JSON.stringify({
-      unit: { name: scheduleDomain.name, version: scheduleDomain.version },
-      global: null,
-      tables: { tasks: scheduleTasks() },
-    }, null, 2)}\n`],
+    [scheduleFile, `${JSON.stringify({ unit: { name: scheduleDomain.name, version: scheduleDomain.version },
+      global: null, tables: { tasks: scheduleTasks() } }, null, 2)}\n`],
   ])
 }

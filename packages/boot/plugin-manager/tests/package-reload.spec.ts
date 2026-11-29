@@ -28,7 +28,7 @@ vi.mock('chokidar', async (original) => {
 })
 
 /** Write the `addon` bundle, whose plugin is its private bare dependency `addon-plugin`. */
-function writeBundle(dir: string, version: number): void {
+function writeBundle(dir: string, version: number, evaluationDir = dir): void {
   const bundleDir = join(dir, 'node_modules', 'addon')
   const pluginDir = join(bundleDir, 'node_modules', 'addon-plugin')
   rmSync(bundleDir, { recursive: true, force: true })
@@ -43,7 +43,7 @@ function writeBundle(dir: string, version: number): void {
   }))
   writeFileSync(join(pluginDir, 'plugin.mjs'), `
 import { appendFileSync } from 'node:fs';
-appendFileSync(${JSON.stringify(join(dir, 'addon-evaluations.log'))}, ${JSON.stringify(`addon:${version}\n`)});
+appendFileSync(${JSON.stringify(join(evaluationDir, 'addon-evaluations.log'))}, ${JSON.stringify(`addon:${version}\n`)});
 export function apply(ctx) {
   ctx.get('packageReloadTrace').push('start:addon:${version}');
   ctx.provide('addonVersion', ${version});
@@ -53,8 +53,8 @@ export function apply(ctx) {
 }
 
 /** Write `addon` and save it as a profile dependency, as `pnpm add` does. */
-function installFiles(dir: string, version: number): void {
-  writeBundle(dir, version)
+function installFiles(dir: string, version: number, evaluationDir = dir): void {
+  writeBundle(dir, version, evaluationDir)
   const manifest = readProfileManifest('test', dir)
   manifest.dependencies = { ...manifest.dependencies, addon: `${version}.0.0` }
   writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest))
@@ -123,7 +123,7 @@ export function apply(ctx) {
   const loaded = loadProfileDirectory('test', dir, installAnchor)
   const profile: ProfileContext = {
     name: 'test', dir, patchPath: join(dir, 'cordis.patch.yml'), installAnchor, cwd: home, home,
-    startedBundles: loaded.layers.map(layer => layer.packageName), overlays: [], telemetryDisabledEnv: undefined,
+    startedBundles: loaded.layers.map(layer => layer.packageName), overlayPaths: [], telemetryDisabledEnv: undefined,
   }
   const resolution = await createRuntimeResolution({ installAnchor, profile: loaded, home })
   const trace: string[] = []
@@ -167,10 +167,10 @@ async function removeAddon(manager: PluginManager, dir: string, trace: string[])
   expect(await manager.removeBundle('addon')).toMatchObject({ application: 'applied' })
 }
 
-function mockPnpm(dir: string, trace: string[], run: (args: readonly string[]) => void, exitCode = 0) {
-  const pnpm = vi.spyOn(operations, 'runProfilePnpm').mockImplementation(async (_context, args) => {
+function mockPnpm(dir: string, trace: string[], run: (args: readonly string[], targetDir: string) => void, exitCode = 0) {
+  const pnpm = vi.spyOn(operations, 'runProfilePnpm').mockImplementation(async (context, args) => {
     trace.push(`pnpm:${String(args[0])}`)
-    run(args)
+    run(args, context.dir ?? dir)
     return {
       exitCode, output: exitCode === 0 ? 'completed' : 'fixture install failed', truncated: false, logPath: join(dir, 'pnpm.log'),
     }
@@ -182,9 +182,9 @@ function mockPnpm(dir: string, trace: string[], run: (args: readonly string[]) =
 it('publishes a newly installed enabled bundle before its private bare plugin starts', async () => {
   const { ctx, dir, trace, published, manager, parentURL, evaluationPath, entry } = await fixture()
   expect(ctx.pluginPackages.packageOf('addon', parentURL)).toBeUndefined()
-  mockPnpm(dir, trace, (args) => {
+  mockPnpm(dir, trace, (args, targetDir) => {
     expect(args.slice(0, 2)).toEqual(['add', 'addon'])
-    installFiles(dir, 1)
+    installFiles(targetDir, 1, dir)
   })
 
   expect(await manager.installBundle('addon', { enabled: true })).toMatchObject({ application: 'applied', changed: true })
@@ -203,7 +203,7 @@ it('publishes a newly installed enabled bundle before its private bare plugin st
 
 it('publishes a newly installed disabled bundle without evaluating its plugin', async () => {
   const { ctx, dir, trace, published, manager, parentURL, bundleURL, evaluationPath, entry } = await fixture()
-  mockPnpm(dir, trace, () => { installFiles(dir, 1) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 1, dir) })
 
   expect(await manager.installBundle('addon', { enabled: false })).toMatchObject({ application: 'applied', changed: true })
   expect(published).toHaveBeenCalledOnce()
@@ -216,7 +216,7 @@ it('publishes a newly installed disabled bundle without evaluating its plugin', 
 
 it('publishes an enabled bundle before its plugin starts', async () => {
   const { ctx, dir, trace, published, manager, parentURL, evaluationPath, entry } = await fixture()
-  mockPnpm(dir, trace, () => { installFiles(dir, 1) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 1, dir) })
   expect(await manager.installBundle('addon', { enabled: false })).toMatchObject({ application: 'applied' })
   published.mockClear()
   trace.length = 0
@@ -266,15 +266,15 @@ it('keeps the running bundle resolution through later package operations without
   const mapping = ctx.pluginPackages.packageOf('addon-plugin', parentURL)
   expect(previous?.state).toBe(FiberState.ACTIVE)
   expect(mapping?.version).toBe('1.0.0')
-  mockPnpm(dir, trace, (args) => {
+  mockPnpm(dir, trace, (args, targetDir) => {
     if (args[0] === 'add') {
-      installOtherBundle(dir)
+      installOtherBundle(targetDir)
     } else {
       expect(args).toEqual(['remove', 'other'])
-      const manifest = readProfileManifest('test', dir)
+      const manifest = readProfileManifest('test', targetDir)
       delete manifest.dependencies?.other
-      writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest))
-      rmSync(join(dir, 'node_modules', 'other'), { recursive: true })
+      writeFileSync(join(targetDir, 'package.json'), JSON.stringify(manifest))
+      rmSync(join(targetDir, 'node_modules', 'other'), { recursive: true })
     }
   })
   const expectRunningBundle = () => {
@@ -296,7 +296,7 @@ it('keeps the running bundle resolution through later package operations without
   expect(readProfileManifest('test', dir).dsh?.profile?.bundles).toEqual(['core'])
   expect(readProfileManifest('test', dir).dependencies).toEqual({ addon: '1.0.0' })
   expect(existsSync(join(dir, 'node_modules', 'other'))).toBe(false)
-  expect(trace).toEqual(['start:sibling', 'start:addon:1', 'pnpm:add', 'pnpm:remove'])
+  expect(trace).toEqual(['start:sibling', 'start:addon:1', 'pnpm:add'])
 })
 
 it.each(['disable', 'remove'] as const)('retains a shared dependency after %s of its first declaring bundle', async (operation) => {
@@ -324,19 +324,15 @@ it('removes a running bundle after its plugin stops and then publishes', async (
   const previous = entry()?.fiber
   expect(previous?.state).toBe(FiberState.ACTIVE)
   const sibling: unknown = ctx.get('packageReloadSibling')
-  const pnpm = mockPnpm(dir, trace, (args) => {
-    expect(args).toEqual(['remove', 'addon'])
-    expect(entry()).toBeUndefined()
-    removeFiles(dir)
-  })
+  const pnpm = mockPnpm(dir, trace, () => {})
 
   expect(await manager.removeBundle('addon')).toMatchObject({
-    application: 'applied', changed: true, packageResult: { exitCode: 0 },
+    application: 'applied', changed: true,
   })
-  expect(pnpm).toHaveBeenCalledOnce()
-  // The bundle's private mappings go once its plugin stopped; the package's own name goes after pnpm removed it.
+  expect(pnpm).not.toHaveBeenCalled()
+  // The bundle's private mappings go once its plugin stopped; the package's own name goes after the transaction removes the entry.
   expect(published).toHaveBeenCalledTimes(2)
-  expect(trace).toEqual(['start:sibling', 'start:addon:1', 'stop:addon:1', 'publish', 'pnpm:remove', 'publish'])
+  expect(trace).toEqual(['start:sibling', 'start:addon:1', 'stop:addon:1', 'publish', 'publish'])
   expect(previous?.uid).toBeNull()
   expect(existsSync(bundleDir)).toBe(false)
   expect(ctx.pluginPackages.packageOf('addon', parentURL)).toBeUndefined()
@@ -352,17 +348,14 @@ it('removes and publishes a bundle that is not running without HMR', async () =>
   })
   expect(ctx.pluginPackages.packageOf('addon', parentURL)?.version).toBe('1.0.0')
   const sibling: unknown = ctx.get('packageReloadSibling')
-  const pnpm = mockPnpm(dir, trace, (args) => {
-    expect(args).toEqual(['remove', 'addon'])
-    removeFiles(dir)
-  })
+  const pnpm = mockPnpm(dir, trace, () => {})
 
   expect(await manager.removeBundle('addon')).toMatchObject({
-    application: 'restart-required', changed: true, packageResult: { exitCode: 0 },
+    application: 'restart-required', changed: true,
   })
-  expect(pnpm).toHaveBeenCalledOnce()
+  expect(pnpm).not.toHaveBeenCalled()
   expect(published).toHaveBeenCalledOnce()
-  expect(trace).toEqual(['start:sibling', 'pnpm:remove', 'publish'])
+  expect(trace).toEqual(['start:sibling', 'publish'])
   expect(existsSync(bundleDir)).toBe(false)
   expect(readProfileManifest('test', dir).dependencies).not.toHaveProperty('addon')
   expect(ctx.pluginPackages.packageOf('addon', parentURL)).toBeUndefined()
@@ -372,14 +365,14 @@ it('removes and publishes a bundle that is not running without HMR', async () =>
 
 it('refuses to overwrite an installed bundle, and installs another version once it is removed', async () => {
   const { ctx, dir, trace, manager, evaluationPath, entry } = await fixture({ installed: true })
-  const pnpm = mockPnpm(dir, trace, () => { installFiles(dir, 2) })
+  const pnpm = mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 2, dir) })
   expect(await manager.installBundle('addon@2', { enabled: true }))
     .toMatchObject({ application: 'failed', changed: false, error: { code: 'already-installed' } })
   expect(pnpm).not.toHaveBeenCalled()
   await removeAddon(manager, dir, trace)
-  mockPnpm(dir, trace, () => { installFiles(dir, 2) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 2, dir) })
   expect(await manager.installBundle('addon@2', { enabled: true })).toMatchObject({ application: 'applied', changed: true })
-  expect(trace).toEqual(['start:sibling', 'start:addon:1', 'stop:addon:1', 'publish', 'pnpm:remove', 'publish', 'pnpm:add', 'publish', 'start:addon:2'])
+  expect(trace).toEqual(['start:sibling', 'start:addon:1', 'stop:addon:1', 'publish', 'publish', 'pnpm:add', 'publish', 'start:addon:2'])
   expect(entry()?.fiber?.state).toBe(FiberState.ACTIVE)
   expect(ctx.get('addonVersion')).toBe(2)
   expect(readFileSync(evaluationPath, 'utf8')).toBe('addon:1\naddon:2\n')
@@ -388,12 +381,13 @@ it('refuses to overwrite an installed bundle, and installs another version once 
 it('reports the load error when a reinstalled version fails to load', async () => {
   const { ctx, dir, trace, manager, entry } = await fixture({ installed: true })
   await removeAddon(manager, dir, trace)
-  mockPnpm(dir, trace, () => {
-    installFiles(dir, 2)
-    writeFileSync(join(dir, 'node_modules', 'addon', 'node_modules', 'addon-plugin', 'plugin.mjs'), "import 'missing-lib'\n")
+  mockPnpm(dir, trace, (_args, targetDir) => {
+    installFiles(targetDir, 2, dir)
+    writeFileSync(join(targetDir, 'node_modules', 'addon', 'node_modules', 'addon-plugin', 'plugin.mjs'), "import 'missing-lib'\n")
   })
   const result = await manager.installBundle('addon@2', { enabled: true })
-  expect(result).toMatchObject({ application: 'failed', changed: true, error: { code: 'operation-error',
+  // 事务安装加载失败后会自动回滚 Profile 状态。
+  expect(result).toMatchObject({ application: 'failed', changed: false, error: { code: 'operation-error',
     diagnostic: expect.stringMatching(/failed to import: .*'missing-lib'/u) as string } })
   expect(entry()?.fiber?.uid).toBeFalsy()
   expect(ctx.get('addonVersion')).toBeUndefined()
@@ -406,8 +400,9 @@ function linkSource(source: string, version: number): string {
 }
 
 /** Link the profile's addon dependency to a source directory, as a local directory install does. */
-function linkTo(dir: string, source: string, version: number): void {
-  writeBundle(source, version)
+function linkTo(dir: string, source: string, version: number, evaluationDir = dir): void {
+  writeBundle(source, version, evaluationDir)
+  mkdirSync(join(dir, 'node_modules'), { recursive: true })
   rmSync(join(dir, 'node_modules', 'addon'), { recursive: true, force: true })
   symlinkSync(join(source, 'node_modules', 'addon'), join(dir, 'node_modules', 'addon'), process.platform === 'win32' ? 'junction' : 'dir')
   const manifest = readProfileManifest('test', dir)
@@ -421,28 +416,28 @@ it('starts a plugin relinked to another directory without a restart', async () =
   const work = mkdtempSync(join(tmpdir(), 'plugin-manager-relink-'))
   onTestFinished(() => { rmSync(work, { recursive: true, force: true }) })
   await removeAddon(manager, dir, trace)
-  mockPnpm(dir, trace, () => { linkTo(dir, join(work, 'source-2'), 2) })
+  mockPnpm(dir, trace, (_args, targetDir) => { linkTo(targetDir, join(work, 'source-2'), 2, dir) })
   expect(await manager.installBundle(linkSource(join(work, 'source-2'), 2), { enabled: true })).toMatchObject({ application: 'applied' })
   expect(ctx.get('addonVersion')).toBe(2)
   // Removing the bundle stops its plugins and evicts the previous directory, so the next link target is published.
   trace.length = 0
   await removeAddon(manager, dir, trace)
-  mockPnpm(dir, trace, () => { linkTo(dir, join(work, 'source-3'), 3) })
+  mockPnpm(dir, trace, (_args, targetDir) => { linkTo(targetDir, join(work, 'source-3'), 3, dir) })
   expect(await manager.installBundle(linkSource(join(work, 'source-3'), 3), { enabled: true })).toMatchObject({ application: 'applied', changed: true })
-  expect(trace).toEqual(['stop:addon:2', 'publish', 'pnpm:remove', 'publish', 'pnpm:add', 'publish', 'start:addon:3'])
+  expect(trace).toEqual(['stop:addon:2', 'publish', 'publish', 'pnpm:add', 'publish', 'start:addon:3'])
   expect(ctx.get('addonVersion')).toBe(3)
 })
 
 it('starts a registry installation of a package that was linked before', async () => {
   const { ctx, dir, trace, manager } = await fixture({ installed: true })
   await removeAddon(manager, dir, trace)
-  mockPnpm(dir, trace, () => { linkTo(dir, join(dir, '..', 'addon-source-2'), 2) })
+  mockPnpm(dir, trace, (_args, targetDir) => { linkTo(targetDir, join(dir, '..', 'addon-source-2'), 2, dir) })
   expect(await manager.installBundle(linkSource(join(dir, '..', 'addon-source-2'), 2), { enabled: true })).toMatchObject({ application: 'applied' })
   trace.length = 0
   await removeAddon(manager, dir, trace)
-  mockPnpm(dir, trace, () => { installFiles(dir, 3) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 3, dir) })
   expect(await manager.installBundle('addon@3', { enabled: true })).toMatchObject({ application: 'applied', changed: true })
-  expect(trace).toEqual(['stop:addon:2', 'publish', 'pnpm:remove', 'publish', 'pnpm:add', 'publish', 'start:addon:3'])
+  expect(trace).toEqual(['stop:addon:2', 'publish', 'publish', 'pnpm:add', 'publish', 'start:addon:3'])
   expect(ctx.get('addonVersion')).toBe(3)
 })
 
@@ -458,7 +453,7 @@ it('starts a bundle reinstalled from another link target while a plugin outside 
   const { ctx, dir, trace, manager } = await fixture({ installed: true })
   const source = join(dir, '..', 'addon-source-2')
   await removeAddon(manager, dir, trace)
-  mockPnpm(dir, trace, () => { linkTo(dir, source, 2) })
+  mockPnpm(dir, trace, (_args, targetDir) => { linkTo(targetDir, source, 2, dir) })
   expect(await manager.installBundle(linkSource(source, 2), { enabled: true })).toMatchObject({ application: 'applied' })
   const extra = join(realpathSync(source), 'node_modules', 'addon', 'extra.mjs')
   writeFileSync(extra, "export function apply(ctx) { ctx.get('packageReloadTrace')?.push('start:extra') }\n")
@@ -467,7 +462,7 @@ it('starts a bundle reinstalled from another link target while a plugin outside 
   await ctx.plugin(ctx.loader.unwrapExports(await ctx.loader.import(pathToFileURL(extra).href)) as Plugin)
   await removeAddon(manager, dir, trace)
   trace.length = 0
-  mockPnpm(dir, trace, () => { linkTo(dir, join(dir, '..', 'addon-source-3'), 3) })
+  mockPnpm(dir, trace, (_args, targetDir) => { linkTo(targetDir, join(dir, '..', 'addon-source-3'), 3, dir) })
   // Plugins outside a Loader entry are the caller's; the reinstalled bundle starts from the new link target.
   expect(await manager.installBundle(linkSource(join(dir, '..', 'addon-source-3'), 3), { enabled: true }))
     .toMatchObject({ application: 'applied', changed: true })
@@ -511,9 +506,9 @@ it('requires a restart when a reinstalled plugin also runs outside a Loader entr
   const url = pathToFileURL(join(dir, 'node_modules', 'addon', 'node_modules', 'addon-plugin', 'plugin.mjs')).href
   await ctx.plugin(ctx.loader.unwrapExports(await ctx.loader.import(url)) as Plugin)
   // Removing the files of a plugin that keeps running outside a Loader entry waits for a restart too.
-  mockPnpm(dir, trace, () => { removeFiles(dir) })
+  mockPnpm(dir, trace, () => {})
   expect(await manager.removeBundle('addon')).toMatchObject({ application: 'restart-required', restartReason: 'unmanaged-plugin' })
-  mockPnpm(dir, trace, () => { installFiles(dir, 2) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 2, dir) })
   expect(await manager.installBundle('addon@2', { enabled: false }))
     .toMatchObject({ application: 'restart-required', restartReason: 'unmanaged-plugin', changed: true })
   expect(ctx.get('addonVersion')).toBe(1)
@@ -525,9 +520,9 @@ it('keeps the no-HMR restart when publishing the resolution needs a restart, and
     .mockRejectedValueOnce(new ResolutionRestartRequired('moved'))
     .mockRejectedValueOnce(new Error('resolution unreadable'))
   onTestFinished(() => { refresh.mockRestore() })
-  mockPnpm(dir, trace, () => { installFiles(dir, 1) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 1, dir) })
   expect(await manager.installBundle('addon')).toMatchObject({ application: 'restart-required', restartReason: 'no-hmr' })
-  mockPnpm(dir, trace, () => { removeFiles(dir) })
+  mockPnpm(dir, trace, () => {})
   expect(await manager.removeBundle('addon')).toMatchObject({ application: 'failed', error: { diagnostic: 'resolution unreadable' } })
 })
 
@@ -535,14 +530,14 @@ it('requires a restart when a tarball whose package is known only after installa
   const { dir, trace, manager } = await fixture({ live: false, installed: true })
   const tarball = join(dir, '..', 'addon-2.tgz')
   writeFileSync(tarball, '')
-  mockPnpm(dir, trace, () => { installFiles(dir, 2) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 2, dir) })
   expect(await manager.installBundle(tarball, { enabled: true }))
     .toMatchObject({ application: 'restart-required', restartReason: 'no-hmr', bundle: 'addon', changed: true })
 })
 
 it('installs over an installed bundle without HMR and keeps the running version until the restart', async () => {
   const { ctx, dir, trace, published, manager } = await fixture({ live: false, installed: true })
-  mockPnpm(dir, trace, () => { installFiles(dir, 2) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 2, dir) })
   expect(await manager.installBundle('addon@2', { enabled: true }))
     .toMatchObject({ application: 'restart-required', restartReason: 'no-hmr', changed: true })
   expect(published).not.toHaveBeenCalled()
@@ -551,7 +546,7 @@ it('installs over an installed bundle without HMR and keeps the running version 
 
 it('publishes nothing after installation fails', async () => {
   const { ctx, dir, trace, published, manager, parentURL, evaluationPath, entry } = await fixture()
-  mockPnpm(dir, trace, () => { installFiles(dir, 1) }, 1)
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 1, dir) }, 1)
 
   expect(await manager.installBundle('addon', { enabled: true })).toMatchObject({
     application: 'failed', changed: false, error: { diagnostic: 'fixture install failed' }, packageResult: { exitCode: 1 },
@@ -564,37 +559,37 @@ it('publishes nothing after installation fails', async () => {
   expect(existsSync(evaluationPath)).toBe(false)
 })
 
-it.each(['install', 'remove'] as const)('keeps successful %s disk changes when resolution publication fails', async (operation) => {
-  const { ctx, dir, trace, published, manager, parentURL, entry } = await fixture({ installed: operation === 'remove' })
-  mockPnpm(dir, trace, () => { if (operation === 'install') installFiles(dir, 1); else removeFiles(dir) })
+it.each(['install', 'remove'] as const)('rolls back %s disk changes when resolution publication fails', async (operation) => {
+  const { dir, trace, published, manager } = await fixture({ installed: operation === 'remove' })
+  mockPnpm(dir, trace, (_args, targetDir) => { if (operation === 'install') installFiles(targetDir, 1, dir) })
   const publish = published.getMockImplementation()
-  // Removal publishes once its plugins stopped and again after pnpm removed the package; the second publication fails.
+  let calls = 0
+  // 事务安装或卸载在发布解析表失败时自动回滚持久状态，因此第 1 次发布失败后回滚期间允许恢复发布。
   published.mockImplementation((successor) => {
-    if (operation === 'install' || trace.includes('pnpm:remove')) throw new Error('publication rejected')
+    calls += 1
+    if ((operation === 'install' && calls === 1) || (operation === 'remove' && calls === 2)) {
+      throw new Error('publication rejected')
+    }
     publish?.(successor)
   })
 
   const result = operation === 'install' ? await manager.installBundle('addon') : await manager.removeBundle('addon')
 
   expect(result).toMatchObject({
-    application: 'failed', changed: true, error: { diagnostic: 'publication rejected' }, packageResult: { exitCode: 0 },
+    application: 'failed', changed: false, error: { diagnostic: 'publication rejected' },
   })
-  expect(published).toHaveBeenCalledTimes(operation === 'install' ? 1 : 2)
   const manifest = readProfileManifest('test', dir)
-  expect(manifest.dependencies).toEqual(operation === 'install' ? { addon: '1.0.0' } : {})
-  expect(manifest.dsh?.profile?.bundles).toEqual(operation === 'install' ? ['core', 'addon'] : ['core'])
-  expect(existsSync(join(dir, 'node_modules', 'addon'))).toBe(operation === 'install')
-  // A removal publishes the bundle's private mappings away once its plugins stopped.
-  expect(ctx.pluginPackages.packageOf('addon-plugin', parentURL)).toBeUndefined()
-  expect(entry()).toBeUndefined()
+  expect(manifest.dependencies).toEqual(operation === 'install' ? {} : { addon: '1.0.0' })
+  expect(manifest.dsh?.profile?.bundles).toEqual(operation === 'install' ? ['core'] : ['core', 'addon'])
+  expect(existsSync(join(dir, 'node_modules', 'addon'))).toBe(operation === 'remove')
 })
 
 it('publishes nothing after installation is cancelled', async () => {
   const { ctx, dir, trace, published, manager, parentURL, evaluationPath, entry } = await fixture()
   const started = Promise.withResolvers<undefined>()
   const stopped = Promise.withResolvers<undefined>()
-  const pnpm = vi.spyOn(operations, 'runProfilePnpm').mockImplementation(async (_context, _args, options) => {
-    installFiles(dir, 1)
+  const pnpm = vi.spyOn(operations, 'runProfilePnpm').mockImplementation(async (context, _args, options) => {
+    installFiles(context.dir ?? dir, 1, dir)
     const signal = options.signal
     if (signal === undefined) throw new Error('Installation did not supply its cancellation signal')
     const abort = () => { stopped.resolve(undefined) }
@@ -624,7 +619,7 @@ it('publishes nothing after installation is cancelled', async () => {
 
 it('publishes a newly installed bundle without HMR and leaves its activation to the restart', async () => {
   const { ctx, dir, trace, published, manager, parentURL, evaluationPath, entry } = await fixture({ live: false })
-  mockPnpm(dir, trace, () => { installFiles(dir, 1) })
+  mockPnpm(dir, trace, (_args, targetDir) => { installFiles(targetDir, 1, dir) })
 
   expect(await manager.installBundle('addon', { enabled: true })).toMatchObject({ application: 'restart-required', changed: true })
   expect(published).toHaveBeenCalledOnce()
@@ -641,8 +636,8 @@ it('reports restart-required when a reinstallation cannot compare the loaded mod
   const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
   onTestFinished(() => { warn.mockRestore() })
   await removeAddon(manager, dir, trace)
-  mockPnpm(dir, trace, () => {
-    installFiles(dir, 2)
+  mockPnpm(dir, trace, (_args, targetDir) => {
+    installFiles(targetDir, 2, dir)
     writeFileSync(join(dir, 'node_modules', '@broken'), '')
   })
   const result = await manager.installBundle('addon@2', { enabled: true })

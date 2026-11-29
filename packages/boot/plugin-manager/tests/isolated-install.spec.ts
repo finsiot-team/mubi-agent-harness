@@ -107,7 +107,7 @@ it.each(['registry', 'local'] as const)('隔离安装 %s 来源的插件和其�
   const profile: ProfileContext = {
     name: 'test', dir, patchPath: join(dir, 'cordis.patch.yml'), installAnchor, cwd: root, home: root,
     startedBundles: loadProfileDirectory('test', dir, installAnchor).layers.map(layer => layer.packageName),
-    overlays: [], telemetryDisabledEnv: undefined,
+    overlayPaths: [], telemetryDisabledEnv: undefined,
     packageManager: { command: process.execPath, args: ['--expose-internals', pnpm], env: {
       HOME: root, npm_config_userconfig: npmrc, npm_config_globalconfig: npmrc,
       HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', NO_PROXY: '127.0.0.1',

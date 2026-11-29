@@ -385,7 +385,14 @@ class Hmr extends Service {
       })
       yield () => { unsubscribe(); started.resolve(false); return Promise.resolve() }
       const manifestPath = join(profile.dir, 'package.json')
-      const patchFiles = [profile.patchPath, join(profile.home, PROFILE_PATCH_FILENAME)]
+      // A file named by several layers or repeated `--patch` options, under any spelling, is watched and compared once.
+      const canonicalFiles = new Set<string>()
+      const patchFiles = [profile.patchPath, join(profile.home, PROFILE_PATCH_FILENAME), ...profile.overlayPaths].filter((filename) => {
+        const canonical = canonicalPath(filename)
+        if (canonicalFiles.has(canonical)) return false
+        canonicalFiles.add(canonical)
+        return true
+      })
       let lastInputs: string | undefined
       let lastBundles = JSON.stringify(profile.startedBundles)
       const refresh = async (manifestOnly: boolean): Promise<void> => {
@@ -472,7 +479,10 @@ class Hmr extends Service {
           loader.exit()
           return
         }
-        for (const include of includes) await include.refresh()
+        for (const include of includes) {
+          // A rejected refresh reports unsaved runtime changes; Include keeps its running tree.
+          try { await include.refresh() } catch (error) { this.ctx.logger.warn(error) }
+        }
         if (this.stashed.size > 0) {
           try { await this.partialReload() } finally { this.stashed.clear() }
         }
@@ -681,10 +691,12 @@ class Hmr extends Service {
       activated: Fiber[] = [],
     ) => {
       for (const [previousFiber, implementation] of replacements.getActiveImplementations(this.ctx, plugin, fibers)) {
-        const fiber = previousFiber.fiber.parent.registry.plugin(implementation, previousFiber.config, this.getOuterStack).ctx.fiber
+        const wrapper = previousFiber.fiber.parent.registry.plugin(implementation, previousFiber.config, this.getOuterStack)
+        const fiber = wrapper.ctx.fiber
         if (previousFiber.entry !== undefined) {
           fiber.entry = previousFiber.entry
-          previousFiber.entry.fiber = fiber
+          // Like Loader activation, store the registry wrapper; identity checks compare `.ctx.fiber`.
+          previousFiber.entry.fiber = wrapper
         }
         activated.push(fiber)
       }
@@ -834,7 +846,7 @@ class Hmr extends Service {
       const owner = (fiber: Fiber): Entry | undefined => {
         for (let current = fiber; current.uid !== 0; current = current.parent.fiber) {
           const entry = current.entry
-          if (entry?.fiber === current && managed.has(entry) && affectedFibers.has(current)) return entry
+          if (entry?.fiber?.ctx.fiber === current && managed.has(entry) && affectedFibers.has(current)) return entry
         }
         return undefined
       }
@@ -890,12 +902,13 @@ class Hmr extends Service {
    * @param dropped Real directories, with a trailing separator, of the dropped mappings.
    * @param kept Real directories, with a trailing separator, of the mappings that stay.
    */
-  private async evictDropped(dropped: readonly string[], kept: ReadonlySet<string>): Promise<void> {
+  private async evictDropped(dropped: readonly string[], kept: ReadonlySet<string>, retained: ReadonlySet<string>): Promise<void> {
     if (dropped.length === 0) return
     const host = new Set(await this.hostModules())
     const urls = this.profileModules(dropped).filter((url) => {
       const filename = fileURLToPath(url)
-      return !host.has(url) && ![...kept].some(dir => filename.startsWith(dir))
+      // 仍有未托管插件或宿主静态图持有的 pending 模块不能被驱逐，否则下次重载会漏报重启需求。
+      return !host.has(url) && !retained.has(url) && ![...kept].some(dir => filename.startsWith(dir))
     })
     for (const url of urls) for (const manifest of packageManifests(url, dropped)) this.manifests.invalidate(manifest)
     this.evict(urls)
@@ -943,12 +956,16 @@ class Hmr extends Service {
       comparedAt = this.files.now()
       // A failed comparison keeps every record, so the next recomposition compares the same modules again.
       comparison = await this.contained('comparing loaded modules with disk', () => {
-        const roots = [...new Set([...profileRoots(profile.dir), ...dropped])]
+        const localRoots = profileRoots(profile.dir)
+        const roots = [...new Set([...localRoots, ...dropped])]
         const compared = this.files.compare(this.profileModules(roots))
-        // 回滚会将入口切回旧目录，失败版本的文件本身仍在；必须主动替换其已加载模块。
+        // 回滚会将入口切回旧目录，隔离单元内失败版本的文件本身仍在；仅对 Profile 目录内的失效映射主动替换其已加载模块。
         for (const url of this.profileModules(dropped)) {
           const filename = fileURLToPath(url)
-          if (![...currentMapped].some(dir => filename.startsWith(dir))) compared.stale.add(url)
+          if (localRoots.some(root => filename.startsWith(root))
+            && ![...currentMapped].some(dir => filename.startsWith(dir))) {
+            compared.stale.add(url)
+          }
         }
         return Promise.resolve({ roots, ...compared })
       }, undefined)
@@ -977,14 +994,14 @@ class Hmr extends Service {
           return job !== undefined && namespaceOf(job) === undefined
         }))
       }, undefined)
-      const result = await recomposeProfile(this.ownerContext.root, patches, 'dsh', { requiredIds, running })
+      const result = await recomposeProfile(this.ownerContext[Context.root], patches, 'dsh', { requiredIds, running })
       const restartReason = compared === undefined || unavailable ? 'module-comparison' : result.restartReason
       return { warnings: result.warnings, pending, ...restartReason === undefined ? {} : { restartReason } }
     } finally {
       const recorded = comparison
       await this.contained('evicting dropped packages', async () => {
         const kept = mappedDirectories(this.ownerContext.get('pluginPackages')?.resolution)
-        await this.evictDropped([...mapped].filter(dir => !kept.has(dir)), kept)
+        await this.evictDropped([...mapped].filter(dir => !kept.has(dir)), kept, new Set(pending.map(({ url }) => url)))
         this.mapped = kept
       }, undefined)
       await this.contained('recording loaded module files', () => {
