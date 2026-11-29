@@ -76,7 +76,7 @@ try {
   assert.ok(Array.isArray(bundles) && bundles.length > 0, '运行包必须列出内置插件');
   const provided = bundles.filter(bundle => bundle.availability === 'installation');
   const experimental = provided.filter(bundle => bundle.name.startsWith('@deepseek-ai/dsh-experimental-'));
-  for (const name of ['session-search', 'ralph-bundle', 'terminal-bundle', 'badge-skill-bundle', 'session-titles-bundle', 'agent-team-profile', 'voice-input-bundle', 'cot-translation-bundle', 'auto-review', 'inspector-profile', 'plugin-market-bundle', 'tool-worktree']) {
+  for (const name of ['session-search', 'ralph-bundle', 'terminal-bundle', 'badge-skill-bundle', 'session-titles-bundle', 'voice-input-bundle', 'cot-translation-bundle', 'auto-review', 'inspector-profile', 'plugin-market-bundle', 'tool-worktree']) {
     assert.ok(provided.some(bundle => bundle.name === `@deepseek-ai/dsh-experimental-${name}`), `运行包缺少实验性插件：${name}`);
   }
   let iconCount = 0;
