@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: harness-server-release-${{ inputs.tag || github.ref_name }}
+  group: harness-server-release-${{ inputs.tag || github.ref_name }}-${{ inputs.platforms || 'all' }}
   cancel-in-progress: false
 
 jobs:
