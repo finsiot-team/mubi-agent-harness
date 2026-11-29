@@ -21,7 +21,7 @@ on:
           - linux-x64
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: harness-server-release-${{ inputs.tag || github.ref_name }}-${{ inputs.platforms || 'all' }}
@@ -96,6 +96,20 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target
         shell: bash
         run: bash deploy/package.sh --target "${{ matrix.target }}" --output deploy/releases
+
+      - name: 保存运行包到 GitHub Release
+        if: github.event_name == 'workflow_dispatch' && (inputs.platforms == 'all' || inputs.platforms == matrix.target)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          TARGET_PLATFORM: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          archive="deploy/releases/mubi-agent-harness-${RELEASE_VERSION}-${TARGET_PLATFORM}.tar.gz"
+          gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256"
 
       - name: 上传运行包到 Mubi Server Agent 版本管理
         if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target
