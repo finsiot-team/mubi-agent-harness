@@ -30,7 +30,7 @@ function absolutePath(value, name) {
 }
 
 /**
- * 校验可持久化的 Web 启动参数并解析固定监听地址；patch 相对调用目录转换为绝对路径。
+ * 校验可持久化的 Web 启动参数；固定地址和运行时自动选址互斥。
  * @param {string[]} input 启动参数，patch 必须在 Web 参数之前。
  * @param {{allowMissingHost?: boolean}} options 仅自动识别前允许缺少 host；省略时 host 与 port 均必填。
  * @returns {{args: string[], host: string | undefined, port: number}} 保留参数顺序；允许缺少 host 时交由调用方显式解析。
@@ -39,12 +39,20 @@ export function validateWebArgs(input, { allowMissingHost = false } = {}) {
   if (!Array.isArray(input)) throw new Error('Web 启动参数必须是数组。');
   const args = [];
   let host;
+  let autoHost = false;
   let port;
   let publicUrlSeen = false;
   let webStarted = false;
   const tlsFiles = new Set();
   for (let index = 0; index < input.length; index += 1) {
     const flag = textValue(input[index], '启动参数');
+    if (flag === '--auto-host') {
+      if (autoHost) throw new Error('--auto-host 不能重复。');
+      autoHost = true;
+      webStarted = true;
+      args.push(flag);
+      continue;
+    }
     if (flag === '--no-open') {
       webStarted = true;
       args.push(flag);
@@ -102,7 +110,8 @@ export function validateWebArgs(input, { allowMissingHost = false } = {}) {
     }
   }
   if (tlsFiles.size === 1) throw new Error('--tls-cert 与 --tls-key 必须成对提供。');
-  if ((!allowMissingHost && host === undefined) || port === undefined) throw new Error('服务参数必须同时指定 --host 与 --port。');
+  if (autoHost && host !== undefined) throw new Error('--auto-host 不能与 --host 同时使用。');
+  if ((!allowMissingHost && host === undefined && !autoHost) || port === undefined) throw new Error('服务参数必须同时指定 --host 或 --auto-host 与 --port。');
   return { args, host, port };
 }
 
@@ -119,7 +128,7 @@ export async function resolveServiceWebArgs(input, savedArgs, detectHost) {
   if (!args.includes('--port')) args.push('--port', '13080');
   // 先校验用户参数，避免未知参数或缺值被网络检测错误掩盖。
   const parsed = validateWebArgs(args, { allowMissingHost: true });
-  if (parsed.host !== undefined) return parsed;
+  if (parsed.host !== undefined || parsed.args.includes('--auto-host')) return parsed;
   const detected = await detectHost();
   return {
     ...validateWebArgs([...parsed.args, '--host', detected.host]),
@@ -138,8 +147,11 @@ function serviceValues(config) {
   }
   const { args, host, port } = validateWebArgs(config.webArgs);
   if (config.host !== host || config.port !== port) throw new Error('服务监听地址与保存的 Web 参数不一致。');
+  const autoHost = args.includes('--auto-host');
   return {
-    command: ['/bin/bash', join(config.deployDir, 'run.sh'), ...args],
+    command: autoHost
+      ? [config.nodeBin, join(config.deployDir, 'service-dynamic-host.mjs'), ...args.filter(arg => arg !== '--auto-host')]
+      : ['/bin/bash', join(config.deployDir, 'run.sh'), ...args],
     env: {
       HOME: config.userHome,
       PATH: config.path,

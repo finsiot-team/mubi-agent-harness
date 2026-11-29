@@ -99,6 +99,14 @@ Replace the example IP with the target host's actual address; the official `--ho
 
 Supplying Web arguments again replaces the entire previous argument set: omitting `--host` detects the IP again, and omitting `--port` uses `13080`. After a server IP change, rerun `bash deploy/start.sh --port 13080` and include any reverse-proxy or other arguments you need to retain.
 
+For a DHCP address that can change, enable persistent automatic binding:
+
+```bash
+bash deploy/start.sh --auto-host --port 13080 --trusted-host mac-hostname.local
+```
+
+Use the Mac's actual Bonjour name if clients can resolve it. `--auto-host` cannot be combined with `--host`. It saves the mode instead of the current address, detects the default-route IPv4 on each launch, and restarts the listener if the address changes while running. Active requests can be interrupted during rebinding. If the network is not ready at boot, the service manager retries. For Edge and Harness on the same Mac, retain `host.docker.internal` in the Edge Agent URL so the browser follows the Edge page hostname.
+
 Logs provide a link containing a login token. The runtime package derives this token from the persistent authentication secret in `DSH_HOME/.credentials.yaml`; with the same `DSH_HOME`, host and port, the link remains usable after service restarts. Each browser receives a 30-day cookie on first login, so routine access and service restarts do not require pasting the link again. After replacing or removing the secret, obtain a link from the new startup logs and log in again. This link is a credential; do not publish it or paste it into chat. Configure models and accounts in Harness's native pages.
 
 ## Install MubiAgent from the plugin market

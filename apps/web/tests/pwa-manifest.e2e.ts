@@ -127,16 +127,25 @@ it('decodes every generated and shipped icon with full artwork and its intended 
   } finally { await browser.close() }
 })
 
-it('ships fixed-color favicons selected by document media queries', async () => {
+it('ships the helmet favicon for both document color schemes', async () => {
   const index = await readFile(join(DIST_ROOT, 'index.html'), 'utf8')
-  expect(index).toContain('<link rel="icon" type="image/svg+xml" href="./favicon-dark.svg" media="(prefers-color-scheme: dark)" />')
-  expect(index).toContain('<link rel="icon" type="image/svg+xml" href="./favicon.svg" media="(prefers-color-scheme: light)" />')
-  const light = await readFile(join(DIST_ROOT, 'favicon.svg'), 'utf8')
-  const dark = await readFile(join(DIST_ROOT, 'favicon-dark.svg'), 'utf8')
-  expect(light).not.toContain('<style>')
-  expect(light).toContain('fill="#000"')
-  expect(dark).toContain('fill="#fff"')
-  expect(dark.replace('fill="#fff"', 'fill="#000"')).toBe(light)
+  expect(index).toContain('<link rel="icon" type="image/x-icon" href="./favicon.ico" sizes="16x16 32x32 48x48" />')
+  expect(index).not.toContain('href="./favicon.svg"')
+  expect(index).not.toContain('href="./favicon-dark.svg"')
+  expect(await readFile(join(DIST_ROOT, 'favicon.ico')))
+    .toEqual(await readFile(join(ICON_OUTPUT_DIRECTORY, 'favicon.ico')))
+  const browser = await chromium.launch({ headless: true })
+  try {
+    const page = await browser.newPage()
+    const ico = await readFile(join(DIST_ROOT, 'favicon.ico'))
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme })
+      const image = await pixels(page, `data:image/x-icon;base64,${ico.toString('base64')}`, 48)
+      expect([image.width, image.height]).toEqual([48, 48])
+      expect(image.ink).toBeGreaterThan(0)
+      expect(image.corners).toEqual([0, 0, 0, 0])
+    }
+  } finally { await browser.close() }
 })
 
 it('preserves fractional coverage along the Apple icon curves', async () => {

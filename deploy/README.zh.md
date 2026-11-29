@@ -99,6 +99,14 @@ bash deploy/start.sh --host 192.168.1.30 --port 13080
 
 重新传入 Web 参数会整体替换上次参数：省略 `--host` 重新识别 IP，省略 `--port` 使用 `13080`。服务器 IP 改变后，重新执行 `bash deploy/start.sh --port 13080`，并一并提供需要保留的反向代理等参数。
 
+局域网地址可能变化时，开启持久自动选址：
+
+```bash
+bash deploy/start.sh --auto-host --port 13080 --trusted-host mac-hostname.local
+```
+
+将示例 `.local` 名称替换为客户端可解析的实际 Mac 名称。`--auto-host` 与 `--host` 互斥。服务保存选址模式而非当次 IP，每次启动读取默认路由网卡的 IPv4；运行中地址变化会重启监听，正在执行的请求可能中断。开机时网络未就绪，由服务管理器重试。同机 Edge 的 Agent URL 保留 `host.docker.internal`，监控墙随当前页面的主机名访问。
+
 日志会给出含登录 token 的链接。运行包从 `DSH_HOME/.credentials.yaml` 中的持久认证密钥派生该 token；保留同一 `DSH_HOME`、主机和端口时，服务重启后链接保持可用。每个浏览器首次登录后会获得有效期为 30 天的 cookie，日常访问和服务重启不需要重新粘贴链接。更换或移除认证密钥后，应从新的启动日志获取链接并重新登录。该链接属于凭据，不要公开或粘贴到聊天。模型与账号在 Harness 原生页面配置。
 
 ## 从插件市场安装 MubiAgent

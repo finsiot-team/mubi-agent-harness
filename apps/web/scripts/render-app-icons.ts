@@ -1,15 +1,16 @@
 /**
- * Render the install icons of the Web application from the official
- * application tile.
+ * 生成网页标签图标和 Web 安装图标。
+ * 标签图标使用品牌包中的安全帽 Logo，保留原始比例和透明背景，
+ * 输出 32px PNG 和包含 16/32/48px PNG 图层的 ICO；安装图标仍使用应用 tile。
  *
  * This script rasterizes the official application tile
  * (`apps/desktop/resources/icon.svg`) into the committed PNGs under `public/`.
- * The bare favicon has no background, and its edge-to-edge fins can be cropped
+ * The bare favicon has no background, and its edges can be cropped
  * by a launcher mask. The tile's drop shadow belongs to a desktop window, so
  * every install variant crops it. The generic 192px and 512px icons have
  * transparent rounded corners matching the macOS tile. Safari prefers the
  * linked Apple touch icon, which stays square for system masking. The maskable
- * variant scales the whale inside the platform's safe zone while retaining
+ * variant scales the artwork inside the platform's safe zone while retaining
  * the tile's own gradient to the edges, so no platform mask meets a seam.
  *
  * The committed PNGs are the output; rerun
@@ -25,6 +26,12 @@ import { assertNever } from '@deepseek-ai/dsh-util-values'
 
 /** Vector source owned by the desktop application; 1104 units square with the tile inset. */
 export const TILE_SOURCE = fileURLToPath(new URL('../../desktop/resources/icon.svg', import.meta.url))
+
+/** 网页标签图标的安全帽 Logo 源文件，不修改桌面安装器资源。 */
+export const FAVICON_SOURCE = fileURLToPath(new URL('../../../packages/client/ui-brand-official/src/client/assets/mubi-mark.png', import.meta.url))
+
+/** ICO 内的方形图层尺寸，覆盖普通和高像素密度的浏览器标签。 */
+export const FAVICON_SIZES = [16, 32, 48] as const
 
 /** Directory the generated PNGs are committed to. */
 export const ICON_OUTPUT_DIRECTORY = fileURLToPath(new URL('../public/', import.meta.url))
@@ -197,12 +204,48 @@ export async function renderAppIcons(source: string): Promise<readonly { variant
   })))
 }
 
+/**
+ * 将品牌 PNG 等比缩放到透明方形画布，并封装为多尺寸 ICO。
+ * @param source - 安全帽 Logo 的 PNG 字节。
+ * @returns 32px PNG 和含 16/32/48px 图层的 ICO 字节。
+ */
+export async function renderFavicons(source: Buffer): Promise<{ png: Buffer; ico: Buffer }> {
+  const { default: sharp } = await import('sharp')
+  const layers = await Promise.all(FAVICON_SIZES.map(size => sharp(source)
+    .resize(size, size, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 }, kernel: 'lanczos3' })
+    .png()
+    .toBuffer()))
+  // ICO 目录记录每层 PNG 的尺寸、色深和偏移；PNG 图层保留 Logo 的透明边缘。
+  const directory = Buffer.alloc(6 + FAVICON_SIZES.length * 16)
+  directory.writeUInt16LE(1, 2)
+  directory.writeUInt16LE(FAVICON_SIZES.length, 4)
+  let offset = directory.length
+  for (const [index, size] of FAVICON_SIZES.entries()) {
+    const entry = 6 + index * 16
+    const layer = layers[index]!
+    directory.writeUInt8(size, entry)
+    directory.writeUInt8(size, entry + 1)
+    directory.writeUInt16LE(1, entry + 4)
+    directory.writeUInt16LE(32, entry + 6)
+    directory.writeUInt32LE(layer.length, entry + 8)
+    directory.writeUInt32LE(offset, entry + 12)
+    offset += layer.length
+  }
+  return { png: layers[1]!, ico: Buffer.concat([directory, ...layers]) }
+}
+
 async function main(): Promise<void> {
   const icons = await renderAppIcons(await readFile(TILE_SOURCE, 'utf8'))
+  const favicons = await renderFavicons(await readFile(FAVICON_SOURCE))
   await Promise.all(icons.map(async ({ variant, png }) => {
     await writeFile(resolve(ICON_OUTPUT_DIRECTORY, variant.file), png)
   }))
+  await Promise.all([
+    writeFile(resolve(ICON_OUTPUT_DIRECTORY, 'favicon.png'), favicons.png),
+    writeFile(resolve(ICON_OUTPUT_DIRECTORY, 'favicon.ico'), favicons.ico),
+  ])
   console.info(`app icons: wrote ${icons.map(icon => icon.variant.file).join(', ')} to ${ICON_OUTPUT_DIRECTORY}`)
+  console.info('favicons: wrote favicon.png (32px), favicon.ico (16/32/48px)')
 }
 
 if (process.argv[1] !== undefined && import.meta.filename === resolve(process.argv[1])) await main()

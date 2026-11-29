@@ -8,8 +8,8 @@ import { deriveLaunchToken, patchBrowserAuth, prepareBrowserAuth } from './prepa
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const repository = resolve(here, '../..');
-const original = await readFile(join(repository, 'packages/client/connection/src/browser-auth.ts'), 'utf8');
-const originalDocumentation = await readFile(join(repository, 'packages/client/connection/README.md'), 'utf8');
+const original = await readFile(join(repository, 'packages/host/authentication-token/src/browser-auth.ts'), 'utf8');
+const originalDocumentation = await readFile(join(repository, 'packages/host/authentication-token/README.md'), 'utf8');
 
 test('same persistent credential derives the same token and rotated credentials derive a different token', () => {
   const first = Buffer.alloc(32, 1);
@@ -36,11 +36,11 @@ test('only updates the driver-owned source copy', async t => {
   t.after(() => rm(root, { recursive: true, force: true }));
   const driver = join(root, 'driver');
   const source = join(root, 'source');
-  const target = join(source, 'packages/client/connection/src/browser-auth.ts');
-  const documentation = join(source, 'packages/client/connection/README.md');
+  const target = join(source, 'packages/host/authentication-token/src/browser-auth.ts');
+  const documentation = join(source, 'packages/host/authentication-token/README.md');
   await mkdir(driver);
-  await mkdir(join(source, 'packages/client/connection/src'), { recursive: true });
-  await mkdir(join(source, 'packages/client/connection'), { recursive: true });
+  await mkdir(join(source, 'packages/host/authentication-token/src'), { recursive: true });
+  await mkdir(join(source, 'packages/host/authentication-token'), { recursive: true });
   await copyFile(join(here, 'prepare-browser-auth.mjs'), join(driver, 'prepare-browser-auth.mjs'));
   await writeFile(target, original);
   await writeFile(documentation, originalDocumentation);
@@ -52,8 +52,8 @@ test('only updates the driver-owned source copy', async t => {
   await isolated.prepareBrowserAuth(source);
   assert.equal(await readFile(target, 'utf8'), patched);
   assert.match(await readFile(documentation, 'utf8'), /derived from the persistent browser-session credential/u);
-  assert.equal(await readFile(join(repository, 'packages/client/connection/src/browser-auth.ts'), 'utf8'), original);
-  assert.equal(await readFile(join(repository, 'packages/client/connection/README.md'), 'utf8'), originalDocumentation);
+  assert.equal(await readFile(join(repository, 'packages/host/authentication-token/src/browser-auth.ts'), 'utf8'), original);
+  assert.equal(await readFile(join(repository, 'packages/host/authentication-token/README.md'), 'utf8'), originalDocumentation);
 });
 
 test('rejects an authentication source symlink that escapes the build copy', async t => {
@@ -61,14 +61,14 @@ test('rejects an authentication source symlink that escapes the build copy', asy
   t.after(() => rm(root, { recursive: true, force: true }));
   const driver = join(root, 'driver');
   const source = join(root, 'source');
-  const sourceDir = join(source, 'packages/client/connection/src');
+  const sourceDir = join(source, 'packages/host/authentication-token/src');
   await mkdir(driver);
   await mkdir(sourceDir, { recursive: true });
-  await mkdir(join(source, 'packages/client/connection'), { recursive: true });
+  await mkdir(join(source, 'packages/host/authentication-token'), { recursive: true });
   const outside = join(root, 'external-browser-auth.ts');
   await writeFile(outside, original);
   await symlink(outside, join(sourceDir, 'browser-auth.ts'));
-  await writeFile(join(source, 'packages/client/connection/README.md'), originalDocumentation);
+  await writeFile(join(source, 'packages/host/authentication-token/README.md'), originalDocumentation);
   await copyFile(join(here, 'prepare-browser-auth.mjs'), join(driver, 'prepare-browser-auth.mjs'));
   const isolated = await import(pathToFileURL(join(driver, 'prepare-browser-auth.mjs')).href);
   await assert.rejects(isolated.prepareBrowserAuth(source), /符号链接越出/u);

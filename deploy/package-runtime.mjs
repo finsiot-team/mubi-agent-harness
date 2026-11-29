@@ -11,7 +11,7 @@ import { parseArgs } from 'node:util';
 
 const deploy = dirname(fileURLToPath(import.meta.url));
 const repository = dirname(deploy);
-export const DEPLOY_FILES = ['dsh.sh', 'runtime-env.sh', 'runtime-config.mjs', 'run.sh', 'start.sh', 'service.sh', 'service.mjs', 'service-config.mjs', 'service-host.mjs', 'README.md', 'nginx.conf.example', '.env.example'];
+export const DEPLOY_FILES = ['dsh.sh', 'runtime-env.sh', 'runtime-config.mjs', 'run.sh', 'start.sh', 'service.sh', 'service.mjs', 'service-config.mjs', 'service-host.mjs', 'service-dynamic-host.mjs', 'README.md', 'nginx.conf.example', '.env.example'];
 export const TARGETS = {
   'darwin-arm64': { official: 'macos-arm64', nodeTarget: 'mac-arm64' },
   'linux-x64': { official: 'linux-x64', nodeTarget: 'linux-x64' },

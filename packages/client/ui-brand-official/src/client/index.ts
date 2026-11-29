@@ -1,4 +1,4 @@
-/** Official DeepSeek Harness occupants: the profile-gated sidebar brand slots and the home whale frame layer. */
+/** 为 Harness 侧栏与欢迎区品牌插槽提供 Mubi 图标与名称，并保留首页背景交互层。 */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
@@ -10,18 +10,20 @@ import { OfficialBrandMark, OfficialBrandName } from './Brand.tsx'
 export const inject = ['slots', 'theme']
 
 /**
- * Fill official sidebar artwork and frame the blank home with the whale decoration.
- * @param ctx - Client root context.
+ * 在所有构建 profile 中注册 Mubi 侧栏与欢迎区品牌及首页背景层，等待插槽声明并随其生命周期清理。
+ * @param ctx - 浏览器客户端根上下文。
  */
 export function apply(ctx: ClientContext): void {
   ctx.slots.inject('conversation.hero.frame', () => ctx.slots.register({
     name: 'conversation.hero.frame',
     id: 'pixel-whale',
   }, PixelWhale))
-  if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'official') return
   ctx.slots.inject('sidebar.brand.mark', () =>
     ctx.slots.inject('sidebar.brand.name', function* () {
       yield ctx.slots.register({ name: 'sidebar.brand.mark' }, OfficialBrandMark)
       yield ctx.slots.register({ name: 'sidebar.brand.name' }, OfficialBrandName)
     }))
+  // 欢迎区由会话模块独立声明，单独等待以免阻塞侧栏品牌的展示。
+  ctx.slots.inject('conversation.hero.brand.mark', () =>
+    ctx.slots.register({ name: 'conversation.hero.brand.mark' }, OfficialBrandMark))
 }

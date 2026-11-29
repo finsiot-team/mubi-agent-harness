@@ -38,7 +38,7 @@ export async function prepareExecutableAssets(source) {
 
 /** 在官方依赖恢复完成后、每次生成 SEA 前应用补丁，避免中途 pnpm 安装还原构建器。 */
 export function preparePkgInvocation(script) {
-  const anchor = '    await this.runPnpm(`pkg ${target.spec}`, [';
+  const anchor = '    await this.runPnpm(`pkg ${target.pkgSpec}`, [';
   if (script.split(anchor).length !== 2) throw new Error('官方 pkg 调用位置已变化，请重新核对虚拟文件修复时机');
   const marker = '    // Mubi：依赖恢复后再修补构建副本的 SEA 引导代码。';
   if (script.includes(marker)) return script;

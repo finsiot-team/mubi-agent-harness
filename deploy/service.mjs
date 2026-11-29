@@ -131,11 +131,17 @@ async function snapshot() {
 }
 
 async function assertPortFree(config) {
+  const host = await listeningHost(config);
   await new Promise((resolve, reject) => {
     const server = net.createServer();
-    server.once('error', (error) => reject(new Error(`无法监听 ${config.host}:${config.port}：${error.message}。请先停止占用端口的旧实例。`)));
-    server.listen({ host: config.host, port: config.port, exclusive: true }, () => server.close(resolve));
+    server.once('error', (error) => reject(new Error(`无法监听 ${host}:${config.port}：${error.message}。请先停止占用端口的旧实例。`)));
+    server.listen({ host, port: config.port, exclusive: true }, () => server.close(resolve));
   });
+}
+
+// 自动模式只保存选址规则。状态检查使用当前实际地址，不把上次 DHCP 地址写回配置。
+async function listeningHost(config) {
+  return config.webArgs.includes('--auto-host') ? (await detectServiceHost()).host : config.host;
 }
 
 async function acceptsConnections(config) {
@@ -150,8 +156,20 @@ async function acceptsConnections(config) {
 }
 
 async function listenerReady(config, state) {
-  if (!state.running || !state.pid || !(await acceptsConnections(config))) return false;
+  if (!state.running || !state.pid) return false;
+  const host = await listeningHost(config).catch(() => undefined);
+  if (!host || !(await acceptsConnections({ ...config, host }))) return false;
   if (!isMac) return true;
+  if (config.webArgs.includes('--auto-host')) {
+    // launchd 管理监督器，真正监听端口的是它直接派生的 Harness 子进程。
+    const listeners = await command('/usr/sbin/lsof', ['-nP', `-iTCP@${host}:${config.port}`, '-sTCP:LISTEN', '-t']);
+    if (listeners.code !== 0) return false;
+    for (const pid of listeners.output.split('\n').filter(value => /^\d+$/u.test(value))) {
+      const parent = await command('/bin/ps', ['-p', pid, '-o', 'ppid=']);
+      if (parent.code === 0 && Number(parent.output) === state.pid) return true;
+    }
+    return false;
+  }
   const listener = await command('/usr/sbin/lsof', ['-nP', '-a', '-p', String(state.pid), `-iTCP:${config.port}`, '-sTCP:LISTEN', '-t']);
   return listener.code === 0 && listener.output.split('\n').includes(String(state.pid));
 }
@@ -163,7 +181,7 @@ async function waitReady(config) {
     if (state.enabled && await listenerReady(config, state)) return state;
     await delay(500);
   }
-  throw new Error(`系统已接管服务，但 45 秒内未监听 ${config.host}:${config.port}。请检查 ${config.dataDir}/logs/harness-web.stderr.log；日志可能含登录凭据，不要直接公开。`);
+  throw new Error(`系统已接管服务，但 45 秒内未监听 ${config.host ?? '当前网卡地址'}:${config.port}。请检查 ${config.dataDir}/logs/harness-web.stderr.log；日志可能含登录凭据，不要直接公开。`);
 }
 
 /** 管理员身份仅安装服务定义和调用系统管理器；业务进程始终以部署用户运行。 */
@@ -226,7 +244,13 @@ async function start(config, onlyPrepare = false) {
     return;
   }
   // 只有被本服务管理器确认的旧 listener 才可原位替换，其他端口占用应显式处理。
-  if (!(installed && await listenerReady(config, old))) await assertPortFree(config);
+  const previousText = installed ? await optionalText(configFile) : undefined;
+  const previous = previousText === undefined ? undefined : JSON.parse(previousText);
+  const sameListener = previous?.deployDir === config.deployDir && previous.uid === config.uid
+    && previous.port === config.port
+    && await listeningHost(previous).catch(() => undefined) === await listeningHost(config)
+    && await listenerReady(previous, old);
+  if (!sameListener) await assertPortFree(config);
   const script = isMac
     ? `${unloadMac()}\n/usr/bin/install -o root -g wheel -m 0644 ${q(file)} ${q(installedFile)}\n/bin/launchctl enable ${q(target)}\n/bin/launchctl bootstrap system ${q(installedFile)}`
     : `/usr/bin/install -o root -g root -m 0644 ${q(file)} ${q(installedFile)}\nsystemctl daemon-reload\nsystemctl enable ${q(SYSTEMD_UNIT)}\nsystemctl restart ${q(SYSTEMD_UNIT)}`;
@@ -234,7 +258,8 @@ async function start(config, onlyPrepare = false) {
   // 系统已接受定义后保存启动配置；即使应用启动失败，也能用 status/stop 排查并停止。
   await savePrivate(configFile, `${JSON.stringify(config, null, 2)}\n`);
   const state = await waitReady(config);
-  console.log(`已后台启动，PID ${state.pid}；开机自启已启用。\n地址：http${config.webArgs.includes('--tls-cert') ? 's' : ''}://${net.isIP(config.host) === 6 ? `[${config.host}]` : config.host}:${config.port}\n日志：${config.dataDir}/logs/harness-web.stdout.log`);
+  const host = await listeningHost(config);
+  console.log(`已后台启动，PID ${state.pid}；开机自启已启用。\n地址：http${config.webArgs.includes('--tls-cert') ? 's' : ''}://${net.isIP(host) === 6 ? `[${host}]` : host}:${config.port}\n日志：${config.dataDir}/logs/harness-web.stdout.log`);
 }
 
 async function manage(action) {
@@ -246,7 +271,8 @@ async function manage(action) {
   const state = await snapshot();
   if (action === 'status') {
     const ready = await listenerReady(config, state);
-    console.log(`系统服务：${isMac ? target : SYSTEMD_UNIT}\n进程：${state.running ? `运行中，PID ${state.pid}` : '已停止'}\n监听：${config.host}:${config.port}（${ready ? '就绪' : '未就绪'}）\n开机自启：${state.enabled ? '已启用' : '已关闭'}\n配置：${configFile}\n日志：${config.dataDir}/logs/harness-web.stdout.log`);
+    const host = await listeningHost(config).catch(() => '网卡地址未就绪');
+    console.log(`系统服务：${isMac ? target : SYSTEMD_UNIT}\n进程：${state.running ? `运行中，PID ${state.pid}` : '已停止'}\n监听：${host}:${config.port}（${ready ? '就绪' : '未就绪'}${config.webArgs.includes('--auto-host') ? '，自动选址' : ''}）\n开机自启：${state.enabled ? '已启用' : '已关闭'}\n配置：${configFile}\n日志：${config.dataDir}/logs/harness-web.stdout.log`);
     if (state.running && !ready) process.exitCode = 1;
     return;
   }
@@ -272,7 +298,7 @@ async function manage(action) {
 async function main() {
   const [action = 'help', ...args] = process.argv.slice(2);
   if (action === 'help' || action === '--help' || args.includes('--help')) {
-    console.log('用法：\n  bash deploy/dev.sh --host <本机IP> --port 13080  # 本地前台开发\n  bash deploy/start.sh --port 13080                # 自动识别本机 IP，后台启动并开启开机自启\n  bash deploy/start.sh                            # 首次自动配置；之后复用已保存配置\n  bash deploy/service.sh status|restart|stop|disable\n  bash deploy/start.sh --host <具体IP> --port 13080 # 手动指定监听 IP\n  bash deploy/service.sh prepare --port 13080     # 只生成并校验服务定义\n  bash deploy/run.sh --host <具体IP> --port 13080  # 显式前台运行');
+    console.log('用法：\n  bash deploy/dev.sh --host <本机IP> --port 13080  # 本地前台开发\n  bash deploy/start.sh --auto-host --port 13080    # 每次启动自动选址，IP变化自动重绑\n  bash deploy/start.sh                            # 首次自动配置；之后复用已保存配置\n  bash deploy/service.sh status|restart|stop|disable\n  bash deploy/start.sh --host <具体IP> --port 13080 # 手动指定监听 IP\n  bash deploy/service.sh prepare --port 13080     # 只生成并校验服务定义\n  bash deploy/run.sh --host <具体IP> --port 13080  # 显式前台运行');
     return;
   }
   if (!['start', 'prepare', 'status', 'restart', 'stop', 'disable'].includes(action)) throw new Error(`未知操作：${action}`);

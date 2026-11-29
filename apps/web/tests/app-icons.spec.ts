@@ -3,12 +3,42 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
-  APP_ICON_VARIANTS, ICON_OUTPUT_DIRECTORY, MASKABLE_ARTWORK_SCALE, TILE_SOURCE,
-  maskableDocument, roundedDocument, tileDocument,
+  APP_ICON_VARIANTS, FAVICON_SIZES, FAVICON_SOURCE, ICON_OUTPUT_DIRECTORY, MASKABLE_ARTWORK_SCALE, TILE_SOURCE,
+  maskableDocument, renderFavicons, roundedDocument, tileDocument,
 } from '../scripts/render-app-icons.ts'
 import { pngSize } from './png-size.ts'
 
 describe('web install icons', () => {
+  it('ships the helmet logo as a transparent PNG and a multi-size ICO', async () => {
+    const generated = await renderFavicons(await readFile(FAVICON_SOURCE))
+    expect(await readFile(join(ICON_OUTPUT_DIRECTORY, 'favicon.png'))).toEqual(generated.png)
+    const ico = await readFile(join(ICON_OUTPUT_DIRECTORY, 'favicon.ico'))
+    expect(ico).toEqual(generated.ico)
+    expect(pngSize(generated.png)).toEqual([32, 32])
+    const { default: sharp } = await import('sharp')
+    const { data, info } = await sharp(generated.png).raw().toBuffer({ resolveWithObject: true })
+    expect(info.channels).toBe(4)
+    expect([0, 31, 31 * 32, 32 * 32 - 1].map(pixel => data[pixel * 4 + 3])).toEqual([0, 0, 0, 0])
+    expect([...ico.subarray(0, 6)]).toEqual([0, 0, 1, 0, 3, 0])
+    let expectedOffset = 6 + FAVICON_SIZES.length * 16
+    for (const [index, size] of FAVICON_SIZES.entries()) {
+      const entry = 6 + index * 16
+      expect([ico[entry], ico[entry + 1]]).toEqual([size, size])
+      expect(ico.readUInt16LE(entry + 4)).toBe(1)
+      expect(ico.readUInt16LE(entry + 6)).toBe(32)
+      const offset = ico.readUInt32LE(entry + 12)
+      const length = ico.readUInt32LE(entry + 8)
+      expect(offset).toBe(expectedOffset)
+      expect(pngSize(ico.subarray(offset, offset + length))).toEqual([size, size])
+      expectedOffset += length
+    }
+    expect(expectedOffset).toBe(ico.length)
+    const index = await readFile(new URL('../index.html', import.meta.url), 'utf8')
+    expect(index).toContain('<link rel="icon" type="image/x-icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />')
+    expect(index).not.toContain('href="/favicon.svg"')
+    expect(index).not.toContain('href="/favicon-dark.svg"')
+  })
+
   it('ships every declared variant at its declared edge', async () => {
     for (const variant of APP_ICON_VARIANTS) {
       expect(pngSize(await readFile(join(ICON_OUTPUT_DIRECTORY, variant.file))))

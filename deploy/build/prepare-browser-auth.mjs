@@ -58,7 +58,7 @@ async function assertBuildSource(source) {
 export async function prepareBrowserAuth(source) {
   await assertBuildSource(source);
   const sourceRoot = await realpath(source);
-  const path = join(sourceRoot, 'packages/client/connection/src/browser-auth.ts');
+  const path = join(sourceRoot, 'packages/host/authentication-token/src/browser-auth.ts');
   const realPath = await realpath(path);
   const within = relative(sourceRoot, realPath);
   if (within === '..' || within.startsWith(`..${sep}`) || isAbsolute(within)) {
@@ -68,10 +68,10 @@ export async function prepareBrowserAuth(source) {
   const patched = patchBrowserAuth(original);
   if (patched !== original) await writeFile(realPath, patched);
 
-  const documentationPath = join(sourceRoot, 'packages/client/connection/README.md');
+  const documentationPath = join(sourceRoot, 'packages/host/authentication-token/README.md');
   const documentation = await readFile(documentationPath, 'utf8');
-  const oldLifecycle = 'Each process mints a random launch token.';
-  const newLifecycle = 'The launch token is derived from the persistent browser-session credential, so restarts that reuse the same Harness home retain it.';
+  const oldLifecycle = "Reloading retains this root application's launch token and still-valid Cookies while creating a new plugin-owned shared Peer.";
+  const newLifecycle = 'The launch token is derived from the persistent browser-session credential, so restarts that reuse the same Harness home retain it and still-valid Cookies while creating a new plugin-owned shared Peer.';
   const lifecycleCount = documentation.split(oldLifecycle).length - 1;
   if (documentation.includes(newLifecycle)) {
     if (lifecycleCount !== 0) throw new Error('浏览器认证文档同时包含旧版和持久令牌说明，请重新核对');

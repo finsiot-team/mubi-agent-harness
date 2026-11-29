@@ -39,6 +39,22 @@ test('显式 host 和无参数重启都不重新检测网卡', async () => {
   await assert.rejects(resolveServiceWebArgs([], [], unexpected), /同时指定/);
 });
 
+test('动态选址保留策略而非当前IP，服务定义调用监督器并保留Web参数', async () => {
+  const unexpected = async () => { throw new Error('持久动态配置不应提前选址'); };
+  const saved = ['--auto-host', '--port', '13080', '--trusted-host', 'agent.local'];
+  const parsed = await resolveServiceWebArgs(saved, undefined, unexpected);
+  assert.equal(parsed.host, undefined);
+  assert.deepEqual(await resolveServiceWebArgs([], parsed.args, unexpected), parsed);
+  const dynamic = config({ host: undefined, webArgs: parsed.args });
+  for (const render of [renderLaunchdPlist, renderSystemdUnit]) {
+    const definition = render(dynamic);
+    assert.match(definition, /service-dynamic-host\.mjs/u);
+    assert.match(definition, /agent\.local/u);
+    assert.doesNotMatch(definition, /--auto-host|--host/u);
+  }
+  assert.throws(() => validateWebArgs([...saved, '--host', '127.0.0.1']), /不能与 --host/u);
+});
+
 test('再次指定参数重新识别网卡，保留 patch 及可信主机的参数顺序', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'harness-auto-host-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
