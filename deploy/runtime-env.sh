@@ -21,4 +21,5 @@ else
   HARNESS_RUNTIME_KIND=source
   HARNESS_NODE_BIN="${HARNESS_NODE_BIN:-$(command -v node)}"
 fi
+export HARNESS_APP_DIR
 export HARNESS_NODE_BIN

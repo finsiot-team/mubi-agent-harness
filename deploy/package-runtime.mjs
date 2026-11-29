@@ -11,11 +11,46 @@ import { parseArgs } from 'node:util';
 
 const deploy = dirname(fileURLToPath(import.meta.url));
 const repository = dirname(deploy);
-export const DEPLOY_FILES = ['dsh.sh', 'runtime-env.sh', 'runtime-config.mjs', 'run.sh', 'start.sh', 'service.sh', 'service.mjs', 'service-config.mjs', 'service-host.mjs', 'service-dynamic-host.mjs', 'README.md', 'nginx.conf.example', '.env.example'];
+export const MUBI_VERSION_PATTERN = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-mubi\.[1-9][0-9]*)?$/;
+export const DEPLOY_FILES = [
+  'version.json',
+  'dsh.sh',
+  'runtime-env.sh',
+  'runtime-config.mjs',
+  'run.sh',
+  'start.sh',
+  'service.sh',
+  'service.mjs',
+  'service-config.mjs',
+  'service-host.mjs',
+  'service-dynamic-host.mjs',
+  'mubi-agent.sh',
+  'mubi-agent.mjs',
+  'server-client.mjs',
+  'updater.mjs',
+  'heartbeat.mjs',
+  'README.md',
+  'nginx.conf.example',
+  '.env.example',
+];
 export const TARGETS = {
   'darwin-arm64': { official: 'macos-arm64', nodeTarget: 'mac-arm64' },
   'linux-x64': { official: 'linux-x64', nodeTarget: 'linux-x64' },
 };
+
+/** 读取并校验 Mubi 独立版本清单（deploy/version.json），与上游根 package.json 解耦。 */
+export async function readMubiVersion(versionFile = join(deploy, 'version.json')) {
+  const raw = JSON.parse(await readFile(versionFile, 'utf8'));
+  const version = typeof raw?.version === 'string' ? raw.version.trim() : '';
+  const upstreamVersion = typeof raw?.upstreamVersion === 'string' ? raw.upstreamVersion.trim() : '';
+  if (!MUBI_VERSION_PATTERN.test(version)) {
+    throw new Error(`deploy/version.json 中的 version 无效（必须为 X.Y.Z 或 X.Y.Z-mubi.N）：${version || '(空)'}`);
+  }
+  if (!upstreamVersion) {
+    throw new Error('deploy/version.json 缺少 upstreamVersion');
+  }
+  return { version, upstreamVersion };
+}
 
 /** 只复制 Git 管理的当前源码；运行数据、密钥、构建产物始终不进入构建副本。 */
 export function includeSource(path) {
@@ -109,8 +144,8 @@ export async function validatePackageTree(root) {
   await visit(packageRoot);
 }
 
-async function assemble({ source, work, target, manifest, nodeRoot, pnpmRoot, dockerImage, env, log }) {
-  const name = `mubi-agent-harness-${manifest.version}-${target}`;
+async function assemble({ source, work, target, manifest, mubiVersion, nodeRoot, pnpmRoot, dockerImage, env, log }) {
+  const name = `mubi-agent-harness-${mubiVersion.version}-${target}`;
   const root = join(work, name), runtime = join(root, 'runtime');
   const official = TARGETS[target].official;
   const executable = `deepseek-harness-sdk-runtime-${official}`;
@@ -141,7 +176,15 @@ async function assemble({ source, work, target, manifest, nodeRoot, pnpmRoot, do
   await cp(pnpmRoot, join(runtime, 'pnpm'), { recursive: true, dereference: true });
   const pnpmEntry = 'pnpm/bin/pnpm.cjs';
   await access(join(runtime, pnpmEntry));
-  await writeFile(join(runtime, 'manifest.json'), JSON.stringify({ formatVersion: 1, platform: target, harnessVersion: manifest.version, executable, node: 'node/bin/node', pnpm: pnpmEntry }, null, 2) + '\n');
+  await writeFile(join(runtime, 'manifest.json'), JSON.stringify({
+    formatVersion: 1,
+    platform: target,
+    mubiVersion: mubiVersion.version,
+    harnessVersion: manifest.version,
+    executable,
+    node: 'node/bin/node',
+    pnpm: pnpmEntry,
+  }, null, 2) + '\n');
   await mkdir(join(root, 'bin'), { recursive: true });
   await symlink('../runtime/node/bin/node', join(root, 'bin/node'));
   await writeFile(join(root, 'bin/pnpm'), '#!/usr/bin/env bash\nset -euo pipefail\nMUBI_PACKAGE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"\nexec "$MUBI_PACKAGE_ROOT/runtime/node/bin/node" "$MUBI_PACKAGE_ROOT/runtime/pnpm/bin/pnpm.cjs" "$@"\n', { mode: 0o755 });
@@ -168,7 +211,8 @@ async function assemble({ source, work, target, manifest, nodeRoot, pnpmRoot, do
 /** 将已完成官方构建的独立副本装箱；也用于构建期间修复部署入口后的再次验收。 */
 export async function finishPackage({ source, work, target, nodeRoot, pnpmRoot, dockerImage, output, env = process.env, log }) {
   const manifest = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
-  const root = await assemble({ source, work, target, manifest, nodeRoot, pnpmRoot, dockerImage, env, log });
+  const mubiVersion = await readMubiVersion();
+  const root = await assemble({ source, work, target, manifest, mubiVersion, nodeRoot, pnpmRoot, dockerImage, env, log });
   const archive = join(output, `${basename(root)}.tar.gz`);
   const pending = `${archive}.${process.pid}.part`;
   try {
@@ -197,9 +241,11 @@ export async function packageRuntime(options) {
     await snapshotSource(repository, source, [...new Set(files)]);
     await cp(join(deploy, 'build'), join(work, 'driver'), { recursive: true });
     const manifest = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
+    const mubiVersion = await readMubiVersion();
     const lock = JSON.parse(await readFile(join(source, 'scripts/primary-runtime/lock.json'), 'utf8'));
     env.DSH_CLIENT_COMMIT_HASH = commit;
     env.DSH_TELEMETRY_DISABLED = '1';
+    env.MUBI_CLIENT_VERSION = mubiVersion.version;
     let nodeRoot, pnpmRoot, dockerImage;
     if (options.target === 'darwin-arm64') {
       const archive = await nodeArchive(lock, TARGETS[options.target].nodeTarget, join(deploy, '.package-cache'));
@@ -219,7 +265,7 @@ export async function packageRuntime(options) {
       await command('docker', ['build', '--platform', 'linux/amd64', '--build-arg', `NODE_VERSION=${lock.nodeVersion}`, '--build-arg', `PNPM_VERSION=${manifest.packageManager.slice(5)}`, '-t', image, join(work, 'driver')], { env, log });
       await mkdir(join(work, 'container-home'));
       // 使用调用者身份写 bind mount，Linux 普通用户也能清理临时依赖与编译产物。
-      await command('docker', ['run', '--rm', '--platform', 'linux/amd64', '--user', `${process.getuid()}:${process.getgid()}`, '-v', `${work}:/build`, '-e', 'HOME=/build/container-home', '-e', `DSH_CLIENT_COMMIT_HASH=${commit}`, image, 'bash', '-euc', 'node /build/driver/build-runtime.mjs /build/source linux-x64\ncp -R /opt/mubi-build/node_modules/pnpm /build/pnpm'], { env, log });
+      await command('docker', ['run', '--rm', '--platform', 'linux/amd64', '--user', `${process.getuid()}:${process.getgid()}`, '-v', `${work}:/build`, '-e', 'HOME=/build/container-home', '-e', `DSH_CLIENT_COMMIT_HASH=${commit}`, '-e', `MUBI_CLIENT_VERSION=${mubiVersion.version}`, image, 'bash', '-euc', 'node /build/driver/build-runtime.mjs /build/source linux-x64\ncp -R /opt/mubi-build/node_modules/pnpm /build/pnpm'], { env, log });
       pnpmRoot = join(work, 'pnpm');
     }
     return await finishPackage({ source, work, target: options.target, nodeRoot, pnpmRoot, dockerImage, output: options.output, env, log });

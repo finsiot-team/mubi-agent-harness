@@ -329,7 +329,7 @@ export function SidebarRoot({
               </span>
             </span>
           )
-          return darwinDesktop || !canStartSession
+          const brandControl = darwinDesktop || !canStartSession
             ? <span className={clsx(css.brand, css.wide)}>{identity}</span>
             : (
               <button
@@ -345,6 +345,12 @@ export function SidebarRoot({
                 {identity}
               </button>
             )
+          return (
+            <div className={css.brandCluster}>
+              {brandControl}
+              {renderSlot('sidebar.brand.version', { wide })}
+            </div>
+          )
         })()}
         {!darwinDesktop && toggle}
       </div>

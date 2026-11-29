@@ -5,6 +5,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { PixelWhale } from './home-whale/PixelWhale.tsx'
 import { OfficialBrandMark, OfficialBrandName } from './Brand.tsx'
+import { BrandUpdateToggleBadge, BrandVersionBar } from './VersionUpdater.tsx'
 
 /** Required services: the UI slot registry, and `theme`, whose owner publishes the `useTheme` prop the whale reads. */
 export const inject = ['slots', 'theme']
@@ -23,6 +24,10 @@ export function apply(ctx: ClientContext): void {
       yield ctx.slots.register({ name: 'sidebar.brand.mark' }, OfficialBrandMark)
       yield ctx.slots.register({ name: 'sidebar.brand.name' }, OfficialBrandName)
     }))
+  ctx.slots.inject('sidebar.brand.version', () =>
+    ctx.slots.register({ name: 'sidebar.brand.version' }, BrandVersionBar))
+  ctx.slots.inject('sidebar.toggle.badge', () =>
+    ctx.slots.register({ name: 'sidebar.toggle.badge' }, BrandUpdateToggleBadge))
   // 欢迎区由会话模块独立声明，单独等待以免阻塞侧栏品牌的展示。
   ctx.slots.inject('conversation.hero.brand.mark', () =>
     ctx.slots.register({ name: 'conversation.hero.brand.mark' }, OfficialBrandMark))

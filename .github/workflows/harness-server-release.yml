@@ -1,0 +1,116 @@
+name: Harness 打包并自动上传到 Mubi Server 版本管理
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的版本标签（须与 deploy/version.json 一致，如 v0.2.3-mubi.1）'
+        required: true
+        type: string
+      platforms:
+        description: '构建目标平台'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - darwin-arm64
+          - linux-x64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-server-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-upload:
+    name: Build & Upload (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-14
+          - target: linux-x64
+            runner: ubuntu-24.04
+    steps:
+      - name: 校验发布标签格式
+        id: version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-mubi\.[1-9][0-9]*)?$ ]]; then
+            echo "::error::标签必须符合 vX.Y.Z 或 vX.Y.Z-mubi.N 格式，当前为: $INPUT_TAG"
+            exit 1
+          fi
+          echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${INPUT_TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: 检出目标标签代码
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 安装 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: 校验 deploy/version.json 与 Server 上传凭据
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          MUBI_SERVER_URL: ${{ secrets.MUBI_SERVER_URL }}
+          MUBI_RELEASE_UPLOAD_KEY: ${{ secrets.MUBI_RELEASE_UPLOAD_KEY }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs'
+          const doc = JSON.parse(readFileSync('deploy/version.json', 'utf8'))
+          if (doc.version !== process.env.EXPECTED_VERSION) {
+            throw new Error(`deploy/version.json (${doc.version}) 与发布标签 (${process.env.EXPECTED_VERSION}) 不一致`)
+          }
+          NODE
+          test -n "${MUBI_SERVER_URL:-}" || { echo '::error::缺少仓库 Secret: MUBI_SERVER_URL'; exit 1; }
+          test -n "${MUBI_RELEASE_UPLOAD_KEY:-}" || { echo '::error::缺少仓库 Secret: MUBI_RELEASE_UPLOAD_KEY'; exit 1; }
+
+      - name: 安装依赖
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建 ${{ matrix.target }} 自包含运行包
+        if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target
+        shell: bash
+        run: bash deploy/package.sh --target "${{ matrix.target }}" --output deploy/releases
+
+      - name: 上传运行包到 Mubi Server Agent 版本管理
+        if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          TARGET_PLATFORM: ${{ matrix.target }}
+          MUBI_SERVER_URL: ${{ secrets.MUBI_SERVER_URL }}
+          MUBI_RELEASE_UPLOAD_KEY: ${{ secrets.MUBI_RELEASE_UPLOAD_KEY }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="deploy/releases/mubi-agent-harness-${RELEASE_VERSION}-${TARGET_PLATFORM}.tar.gz"
+          test -f "$ARCHIVE" || { echo "::error::未找到构建产物: $ARCHIVE"; exit 1; }
+          node deploy/upload-release.mjs \
+            --file "$ARCHIVE" \
+            --version "$RELEASE_TAG" \
+            --platform "$TARGET_PLATFORM"

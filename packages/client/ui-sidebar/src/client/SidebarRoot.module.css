@@ -279,8 +279,17 @@
    (figma flows: the main-screen instance is black; blue is brand
    emphasis only). A button only in behavior (New Session shortcut): the
    pointer cursor is the sole affordance — no hover chrome on the mark. */
-.brand {
+.brandCluster {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.brand {
+  flex: 0 1 auto;
   min-width: 0;
   display: inline-flex;
   align-items: center;

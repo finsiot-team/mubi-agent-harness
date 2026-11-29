@@ -47,6 +47,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      */
     'sidebar.brand.name': { kind: 'single'; scope: 'root'; owner: SidebarBrandNameOwnerProps }
     /**
+     * 左上角品牌行正下方的版本号与在线更新入口插槽，独立于 .brand 按钮以避免非法嵌套。
+     */
+    'sidebar.brand.version': { kind: 'single'; scope: 'root'; owner: SidebarBrandVersionOwnerProps }
+    /**
      * Global panel icons. Each list id addresses the matching main panel;
      * the sidebar owns the button and resolves its label from list metadata.
      */
@@ -110,6 +114,12 @@ export interface SidebarBrandMarkOwnerProps {
 export interface SidebarBrandNameOwnerProps {
   /** Marker field: the occupant owns its own content and width. */
   children?: never
+}
+
+/** 左上角版本号与在线更新插槽的宿主属性。 */
+export interface SidebarBrandVersionOwnerProps {
+  /** 侧栏是否处于展开状态。 */
+  wide: boolean
 }
 
 /** Icon presentation supplied by the global panel row. */
@@ -271,6 +281,7 @@ export type SidebarRootComponentProps =
   & PropsRenderSlots<
     | 'sidebar.brand.mark'
     | 'sidebar.brand.name'
+    | 'sidebar.brand.version'
     | 'sidebar.toggle.badge'
     | 'sidebar.panellist.actions'
     | 'sidebar.workspaces'

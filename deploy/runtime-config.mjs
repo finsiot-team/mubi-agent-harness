@@ -40,6 +40,10 @@ export function resolvePackagedRuntime(appDir, platform = `${process.platform}-$
     nodeBin: resolveEntry(manifest.node, 'node', true),
     pnpmEntry: resolveEntry(manifest.pnpm, 'pnpm', false),
     platform: manifest.platform,
+    mubiVersion: typeof manifest.mubiVersion === 'string' && manifest.mubiVersion.trim()
+      ? manifest.mubiVersion.trim()
+      : (typeof manifest.harnessVersion === 'string' ? manifest.harnessVersion.trim() : ''),
+    harnessVersion: typeof manifest.harnessVersion === 'string' ? manifest.harnessVersion.trim() : '',
   };
 }
 
