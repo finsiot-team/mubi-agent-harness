@@ -106,7 +106,9 @@ try {
   for (const bundle of experimental) {
     for (const language of ['zh-CN', 'en']) {
       const detail = await rpc('pluginManager/readBundleDetail', { name: bundle.name, language });
-      assert.equal(detail.status, 'found', `${bundle.name} 缺少 ${language} 插件说明`);
+      // 插件可不声明详细说明；声明后仍必须能读取到非空文档。
+      if (detail.status === 'none') continue;
+      assert.equal(detail.status, 'found', `${bundle.name} 的 ${language} 插件说明状态无效`);
       assert.ok(typeof detail.markdown === 'string' && detail.markdown.trim().length > 0, `${bundle.name} 的 ${language} 插件说明不能为空`);
       documentCount++;
     }
