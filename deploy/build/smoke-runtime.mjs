@@ -91,7 +91,12 @@ try {
   }
   for (const bundle of provided) {
     checkMetadata(bundle.name, bundle.meta);
-    assert.equal(bundle.error, undefined, `${bundle.name} 加载错误：${JSON.stringify(bundle.error)}`);
+    // CUA 仅支持 macOS 和 Windows，Linux 上的明确平台限制属于正常状态。
+    if (bundle.name === '@deepseek-ai/dsh-cua-bundle' && process.platform === 'linux') {
+      assert.equal(bundle.error?.code, 'unsupported-platform', 'Linux 上 CUA 必须报告平台限制');
+    } else {
+      assert.equal(bundle.error, undefined, `${bundle.name} 加载错误：${JSON.stringify(bundle.error)}`);
+    }
     for (const row of bundle.rows) checkMetadata(row.moduleName, row.meta);
     if (bundle.name.startsWith('@deepseek-ai/dsh-experimental-')) {
       assert.ok(bundle.meta?.icon, `${bundle.name} 必须包含实验性插件图标`);
