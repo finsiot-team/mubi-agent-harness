@@ -19,6 +19,10 @@ on:
           - all
           - darwin-arm64
           - linux-x64
+      upload_only:
+        description: '校验并补传 GitHub Release 中的现有安装包'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -30,7 +34,7 @@ concurrency:
 jobs:
   build-and-upload:
     name: Build & Upload (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.upload_only && 'ubuntu-24.04' || matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -55,10 +59,10 @@ jobs:
           echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
           echo "version=${INPUT_TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: 检出目标标签代码
+      - name: 检出待构建代码或当前上传工具
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ steps.version.outputs.tag }}
+          ref: ${{ inputs.upload_only && github.sha || format('refs/tags/{0}', steps.version.outputs.tag) }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -68,19 +72,21 @@ jobs:
           node-version: '24'
 
       - name: 安装 pnpm
+        if: ${{ !inputs.upload_only }}
         uses: pnpm/action-setup@v4
 
       - name: 校验 deploy/version.json 与 Server 上传凭据
         shell: bash
         env:
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
           MUBI_SERVER_URL: ${{ secrets.MUBI_SERVER_URL }}
           MUBI_RELEASE_UPLOAD_KEY: ${{ secrets.MUBI_RELEASE_UPLOAD_KEY }}
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
-          import { readFileSync } from 'node:fs'
-          const doc = JSON.parse(readFileSync('deploy/version.json', 'utf8'))
+          import { execFileSync } from 'node:child_process'
+          const doc = JSON.parse(execFileSync('git', ['show', `refs/tags/${process.env.RELEASE_TAG}:deploy/version.json`], { encoding: 'utf8' }))
           if (doc.version !== process.env.EXPECTED_VERSION) {
             throw new Error(`deploy/version.json (${doc.version}) 与发布标签 (${process.env.EXPECTED_VERSION}) 不一致`)
           }
@@ -89,16 +95,17 @@ jobs:
           test -n "${MUBI_RELEASE_UPLOAD_KEY:-}" || { echo '::error::缺少仓库 Secret: MUBI_RELEASE_UPLOAD_KEY'; exit 1; }
 
       - name: 安装依赖
+        if: ${{ !inputs.upload_only }}
         shell: bash
         run: pnpm install --frozen-lockfile
 
       - name: 构建 ${{ matrix.target }} 自包含运行包
-        if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target
+        if: ${{ !inputs.upload_only && (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target) }}
         shell: bash
         run: bash deploy/package.sh --target "${{ matrix.target }}" --output deploy/releases
 
       - name: 保存运行包到 GitHub Release
-        if: github.event_name == 'workflow_dispatch' && (inputs.platforms == 'all' || inputs.platforms == matrix.target)
+        if: ${{ !inputs.upload_only && github.event_name == 'workflow_dispatch' && (inputs.platforms == 'all' || inputs.platforms == matrix.target) }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -110,6 +117,31 @@ jobs:
           set -euo pipefail
           archive="deploy/releases/mubi-agent-harness-${RELEASE_VERSION}-${TARGET_PLATFORM}.tar.gz"
           gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256"
+
+      - name: 验证 Server 上传入口和密钥
+        if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target
+        env:
+          MUBI_SERVER_URL: ${{ secrets.MUBI_SERVER_URL }}
+          MUBI_RELEASE_UPLOAD_KEY: ${{ secrets.MUBI_RELEASE_UPLOAD_KEY }}
+        run: node deploy/upload-release.mjs --check
+
+      - name: 下载并校验已发布的运行包
+        if: inputs.upload_only && (inputs.platforms == 'all' || inputs.platforms == matrix.target)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          TARGET_PLATFORM: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          archive="mubi-agent-harness-${RELEASE_VERSION}-${TARGET_PLATFORM}.tar.gz"
+          gh release download "$RELEASE_TAG" --pattern "$archive" --pattern "$archive.sha256" --dir deploy/releases
+          cd deploy/releases
+          expected=$(awk -v name="$archive" 'NF == 2 && $2 == name {print $1}' "$archive.sha256")
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$expected" "$archive" | shasum -a 256 -c -
 
       - name: 上传运行包到 Mubi Server Agent 版本管理
         if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target

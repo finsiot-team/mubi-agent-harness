@@ -14,6 +14,44 @@ import { parseArgs } from 'node:util';
 const deployDir = dirname(fileURLToPath(import.meta.url));
 const repoDir = dirname(deployDir);
 
+async function requestHarnessUpload({ serverUrl, uploadKey, body, label, timeout, fetchImpl = fetch }) {
+  const baseUrl = String(serverUrl || '').trim().replace(/\/+$/, '');
+  const key = String(uploadKey || '').trim();
+  if (!baseUrl) throw new Error('缺少 MUBI_SERVER_URL（或 --server）');
+  if (key.length < 32) throw new Error('缺少有效的 MUBI_RELEASE_UPLOAD_KEY（长度至少 32 字符）');
+
+  let response;
+  let responseText;
+  try {
+    response = await fetchImpl(`${baseUrl}/api/external/releases/harness/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}` },
+      body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeout),
+    });
+    responseText = await response.text();
+  } catch (error) {
+    // 只回显错误码和传输字节数，底层异常可能包含服务地址。
+    const cause = error?.cause;
+    const codes = [cause?.code, ...Array.from(cause?.errors ?? [], (entry) => entry?.code)]
+      .filter((code) => typeof code === 'string' && /^(?:E[A-Z0-9_]+|UND_ERR_[A-Z0-9_]+|ERR_[A-Z0-9_]+|CERT_[A-Z0-9_]+)$/.test(code));
+    const reason = [...new Set(codes)].join(' / ') || (error?.name === 'TimeoutError' ? 'TimeoutError' : '未收到完整 HTTP 响应');
+    const bytes = cause?.socket?.bytesWritten;
+    const progress = Number.isSafeInteger(bytes) ? `（已向连接写入 ${bytes} 字节）` : '';
+    throw new Error(`${label}时连接失败：${reason}${progress}`, { cause: error });
+  }
+
+  let data;
+  try {
+    data = JSON.parse(responseText);
+  } catch {
+    // 网关可能回传 HTML 或 URL，保留状态码即可定位这一类拒绝。
+    throw new Error(`${label}返回 HTTP ${response.status}，响应格式不是 Server JSON`);
+  }
+  return { response, data };
+}
+
 async function sha256File(filePath) {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(filePath)) {
@@ -60,10 +98,6 @@ export async function uploadHarnessRelease({
   description,
   fetchImpl = fetch,
 }) {
-  const baseUrl = String(serverUrl || '').trim().replace(/\/+$/, '');
-  const key = String(uploadKey || '').trim();
-  if (!baseUrl) throw new Error('缺少 MUBI_SERVER_URL（或 --server）');
-  if (key.length < 32) throw new Error('缺少有效的 MUBI_RELEASE_UPLOAD_KEY（长度至少 32 字符）');
   if (!['darwin-arm64', 'linux-x64'].includes(platform)) {
     throw new Error(`不支持的平台：${platform}（仅支持 darwin-arm64 或 linux-x64）`);
   }
@@ -85,31 +119,20 @@ export async function uploadHarnessRelease({
   form.append('sha256', digest);
   form.append('file', blob, actualFileName);
 
-  const endpoint = `${baseUrl}/api/external/releases/harness/upload`;
-  const response = await fetchImpl(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${key}`,
-    },
-    body: form,
-    signal: AbortSignal.timeout(1_800_000),
-  });
-  const text = await response.text();
-  let parsed;
-  try {
-    parsed = text ? JSON.parse(text) : {};
-  } catch {
-    throw new Error(`上传失败（HTTP ${response.status}）：${text.slice(0, 300)}`);
+  const { response, data } = await requestHarnessUpload({ serverUrl, uploadKey, body: form, label: `上传 ${platform} 运行包`, timeout: 1_800_000, fetchImpl });
+  if (!response.ok || data?.success === false || (data?.code !== undefined && data.code !== 0 && data.code !== 200)) {
+    throw new Error(`上传到 mubi-server 失败（HTTP ${response.status}）：${data?.msg || data?.message || '缺少错误详情'}`);
   }
-  if (!response.ok || parsed?.success === false || (parsed?.code !== undefined && parsed.code !== 0 && parsed.code !== 200)) {
-    throw new Error(`上传到 mubi-server 失败（HTTP ${response.status}）：${parsed?.msg || parsed?.message || text.slice(0, 300)}`);
+  const receipt = data?.data;
+  if (receipt?.version !== normalizedVersion || receipt?.platform !== platform || receipt?.sha256 !== digest || receipt?.status !== 'draft' || receipt?.uploadStatus !== 'uploaded') {
+    throw new Error(`Server 未确认 ${platform} ${normalizedVersion} 草稿及文件摘要`);
   }
   return {
     version: normalizedVersion,
     platform,
     fileName: actualFileName,
     sha256: digest,
-    data: parsed?.data ?? parsed,
+    data: receipt,
   };
 }
 
@@ -125,8 +148,20 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         description: { type: 'string' },
         'notes-file': { type: 'string' },
         server: { type: 'string' },
+        check: { type: 'boolean' },
       },
     });
+    const serverUrl = values.server || process.env.MUBI_SERVER_URL;
+    const uploadKey = process.env.MUBI_RELEASE_UPLOAD_KEY;
+    if (values.check) {
+      // 不附带表单，Server 完成鉴权后会拒绝请求，不会写入草稿。
+      const { response, data } = await requestHarnessUpload({ serverUrl, uploadKey, label: '检查 Server 上传入口', timeout: 15_000 });
+      if (response.status !== 400 || data?.msg !== '版本上传必须使用 multipart/form-data') {
+        throw new Error(`Server 上传入口检查失败（HTTP ${response.status}）：${data?.msg || '接口响应不匹配'}`);
+      }
+      console.log('Server 上传入口和上传密钥验证通过');
+      process.exit(0);
+    }
     if (!values.file || !values.platform) {
       throw new Error('用法：node deploy/upload-release.mjs --file <tar.gz> --platform darwin-arm64|linux-x64 [--version vX.Y.Z-mubi.N] [--server <url>]');
     }
@@ -143,8 +178,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       description = collectReleaseNotes(version);
     }
     const result = await uploadHarnessRelease({
-      serverUrl: values.server || process.env.MUBI_SERVER_URL,
-      uploadKey: process.env.MUBI_RELEASE_UPLOAD_KEY,
+      serverUrl,
+      uploadKey,
       filePath: resolve(values.file),
       version,
       platform: values.platform,
